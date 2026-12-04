@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "description": "Windows AI screen companion: floating orb, stretched lasso guidance, Gemini routing, safe Hands mode",
   "author": "mewo010",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mewo010/knot-companion.git"
+  },
   "main": "main.js",
   "scripts": {
     "start": "electron .",
