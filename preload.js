@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const CHANNELS = new Set([
   'state', 'guide', 'clear-guide', 'card', 'card:hide', 'status', 'hands', 'display',
-  'bar:open', 'bar:close', 'confirm:show', 'confirm:hide',
+  'bar:open', 'bar:close', 'confirm:show', 'confirm:hide', 'key-status',
 ]);
 
 contextBridge.exposeInMainWorld('companion', {
@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('companion', {
   abort: () => ipcRenderer.send('ui:abort'),
   quit: () => ipcRenderer.send('ui:quit'),
   ready: () => ipcRenderer.invoke('ui:ready'),
+  setKey: (key) => ipcRenderer.invoke('ui:set-key', String(key || '')),
 
   // PC actions (all pass through the main-process Hands toggle + risk confirmation)
   guideTarget: (box, label) => ipcRenderer.invoke('pc:guideTarget', box, label),

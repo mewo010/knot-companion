@@ -14,21 +14,45 @@ const DEFAULT_POINT_QUESTION = 'What is this? Explain what I am pointing at and 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let overlay = null; let overlayDisplay = null; let router = null; let pc = null;
-let state = 'idle'; let handsOn = false; let barOpen = false; let pendingPoint = null;
+let state = 'idle'; let handsOn = true; let barOpen = false; let pendingPoint = null;
 let promptGen = 0; let busy = false; let lastDisplay = null;
 let guideTimer = null; let rlTimer = null;
 const pendingConfirms = new Map(); let confirmSeq = 0;
 
 /* ───────────────────────── config ───────────────────────── */
 
+/** Packaged builds cannot write next to main.js (asar), so userData/.env wins; dev keeps cwd/__dirname. */
+function envFiles() {
+  const list = [];
+  try { list.push(path.join(app.getPath('userData'), '.env')); } catch { /* before ready */ }
+  list.push(path.join(process.cwd(), '.env'), path.join(__dirname, '.env'));
+  return [...new Set(list)];
+}
+
 function loadEnvFile() {
-  try {
-    const txt = fs.readFileSync(path.join(__dirname, '.env'), 'utf8');
-    for (const line of txt.split(/\r?\n/)) {
-      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/i);
-      if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
-    }
-  } catch { /* no .env */ }
+  for (const file of envFiles()) {
+    try {
+      const txt = fs.readFileSync(file, 'utf8');
+      for (const line of txt.split(/\r?\n/)) {
+        const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/i);
+        if (m && !(m[1] in process.env)) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+      }
+    } catch { /* no .env here */ }
+  }
+}
+
+/** Saves a key typed in the UI so the packaged .exe works without a hand-made .env. */
+function saveApiKey(raw) {
+  const key = String(raw || '').replace(/\s+/g, '');
+  if (key.length < 20 || !/^[A-Za-z0-9_-]+$/.test(key)) {
+    throw new Error('That does not look like a Gemini API key.');
+  }
+  const file = path.join(app.getPath('userData'), '.env');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `GEMINI_API_KEY=${key}\n`, 'utf8');
+  process.env.GEMINI_API_KEY = key;
+  if (router) { router.setApiKey(key); router.init().catch(() => {}); }
+  return true;
 }
 
 /* ───────────────────────── overlay window ───────────────────────── */
@@ -46,13 +70,15 @@ function createOverlay(display) {
   overlayDisplay = display;
   overlay.setAlwaysOnTop(true, 'screen-saver');
   overlay.setIgnoreMouseEvents(true, { forward: true }); // click-through on every transparent pixel
-  overlay.setContentProtection(true);                   // excluded from screen capture on Windows 10 2004+
+  // No setContentProtection: on Windows it can black-frame the grab of a transparent window.
+  // captureDisplay() hides the overlay with setOpacity(0) for a few frames instead.
   overlay.loadFile('index.html');
   overlay.once('ready-to-show', () => { fitOverlay(display); overlay.showInactive(); });
   overlay.webContents.on('did-finish-load', () => {
     send('hands', handsOn);
+    send('key-status', { hasKey: !!process.env.GEMINI_API_KEY });
     if (!process.env.GEMINI_API_KEY) {
-      send('card', { text: 'No Gemini key found. Local commands still work. Set GEMINI_API_KEY (or add it to .env) and restart for AI answers.', ttl: 12000 });
+      send('card', { text: 'No Gemini key yet. Local commands still work; paste a key in the bar (key button) for AI answers.', ttl: 12000 });
     }
   });
   if (DEV) overlay.webContents.openDevTools({ mode: 'detach' });
@@ -117,21 +143,30 @@ function abortAll() {
 /* ───────────────────────── screen capture ───────────────────────── */
 
 async function captureDisplay(display) {
-  // Overlay is excluded via setContentProtection; opacity 0 is the belt-and-braces for older Windows builds.
+  // Windows black-frames a transparent always-on-top window in desktopCapturer grabs.
+  // Hiding it with opacity 0 for a couple of frames is reliable and keeps the orb out of the shot.
   overlay.setOpacity(0);
-  await sleep(90);
-  let sources;
+  await sleep(50);
+  let image = null;
   try {
-    sources = await desktopCapturer.getSources({
+    const sources = await desktopCapturer.getSources({
       types: ['screen'],
-      thumbnailSize: { width: Math.round(display.size.width * display.scaleFactor), height: Math.round(display.size.height * display.scaleFactor) },
+      thumbnailSize: {
+        width: Math.round(display.size.width * display.scaleFactor),
+        height: Math.round(display.size.height * display.scaleFactor),
+      },
     });
-  } finally { overlay.setOpacity(1); }
-  const src = sources.find((s) => s.display_id === String(display.id)) || sources[0];
-  if (!src) throw new Error('Screen capture returned no sources');
-  let img = src.thumbnail;
-  if (img.getSize().width > 1280) img = img.resize({ width: 1280, quality: 'good' });
-  return { base64: img.toJPEG(75).toString('base64') };
+    const src = sources.find((s) => String(s.display_id) === String(display.id)) || sources[0];
+    if (!src || src.thumbnail.isEmpty()) throw new Error('Screen capture returned an empty frame');
+    image = src.thumbnail;
+    if (image.getSize().width > 1280) image = image.resize({ width: 1280, quality: 'good' });
+  } finally {
+    overlay.setOpacity(1);       // restored immediately, even when the grab throws
+    overlay.setIgnoreMouseEvents(true, { forward: true });
+  }
+  if (!image) throw new Error('Screen capture failed');
+  const size = image.getSize();
+  return { base64: image.toJPEG(75).toString('base64'), width: size.width, height: size.height };
 }
 
 /* ───────────────────────── prompt flow ───────────────────────── */
@@ -171,7 +206,8 @@ function reportError(err, stale) {
     rlTimer = setTimeout(() => { if (state === 'rate_limited') setState('idle'); }, Math.min(err.retryAfterMs || 3000, 6000));
     return;
   }
-  if (err.fatal || err.status === 401 || err.status === 403) { showCard(`Gemini rejected the API key (${err.status || 'auth'}). Check GEMINI_API_KEY.`, { ttl: 10000 }); return; }
+  if (err.fatal || err.status === 401 || err.status === 403) { showCard(`Gemini rejected the API key (${err.status || 'auth'}). Set a working key from the key button.`, { ttl: 10000 }); return; }
+  if (err.timeout) { showCard('The screen request timed out. Nothing was clicked. Try again.', { ttl: 9000 }); return; }
   showCard(`Something went wrong: ${err.message}`, { ttl: 9000 });
 }
 
@@ -210,7 +246,11 @@ async function runPrompt(rawText) {
     const display = point ? point.display : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
     ensureOverlayOn(display); lastDisplay = display;
     let image = null;
-    if (vision) { await sleep(120); if (stale()) return { ok: false }; image = (await captureDisplay(display)).base64; }
+    if (vision) {
+      await sleep(120);
+      if (stale()) return { ok: false };
+      image = (await captureDisplay(display)).base64;
+    }
     if (stale()) return { ok: false };
 
     let norm = null;
@@ -221,6 +261,7 @@ async function runPrompt(rawText) {
     const res = await router.generate({
       kind: vision ? 'vision' : 'text', system: SYSTEM_PROMPT, complex: isComplexQuery(text),
       prompt: buildPrompt(text || DEFAULT_POINT_QUESTION, { point: norm, vision, hands: handsOn }), imageBase64: image,
+      timeoutMs: vision ? 15000 : 30000,
     });
     if (stale()) return { ok: false };
     await present(res.parsed, display, vision, stale);
@@ -229,28 +270,35 @@ async function runPrompt(rawText) {
     reportError(err, stale);
     return { ok: false, error: err.message };
   } finally {
-    if (!stale()) { busy = false; if (state === 'thinking' || state === 'acting') setState('idle'); }
+    // Whatever happened (timeout, API error, abort), the orb must not stay purple and spinning.
+    if (!stale()) {
+      busy = false;
+      if (state === 'thinking' || state === 'acting') setState('idle');
+    } else if (state === 'thinking') {
+      setState('idle');
+    }
   }
 }
 
 async function present(parsed, display, vision, stale) {
-  let target = vision ? parsed.target : null;
+  let target = vision && parsed.target ? parsed.target : null;
   let note = '';
-  if (!target && !handsOn) {
+  if (!target && parsed.actions.length) {
     const click = parsed.actions.find((a) => a.type === 'click');
-    if (click) target = { box_2d: [click.y - 30, click.x - 30, click.y + 30, click.x + 30], label: click.label };
+    if (click) target = { box_2d: [click.y - 18, click.x - 18, click.y + 18, click.x + 18], label: click.label };
   }
   if (parsed.actions.length && !handsOn) note = ' (Hands is off. Turn it on with Ctrl+Alt+H to let me do this.)';
 
   let anchor = null;
-  if (target) {
+  if (target && target.box_2d) {
     const g = pc.guideTarget(target.box_2d, target.label, { display });
     anchor = { x: g.box.x + g.box.w / 2, y: g.box.y + g.box.h };
     setState('guiding');
     clearTimeout(guideTimer);
     guideTimer = setTimeout(() => { if (state === 'guiding') setState('idle'); }, 13000);
   }
-  showCard((parsed.answer || (target ? target.label : 'Done.')) + note, { anchor });
+  const text = parsed.reply || parsed.answer || (target ? target.label : 'Done.');
+  showCard(text + note, { anchor });
   if (handsOn && parsed.actions.length) await runActions(parsed.actions, display, stale);
 }
 
@@ -313,6 +361,15 @@ function registerIpc() {
   ipcMain.on('ui:abort', (e) => { if (trusted(e)) abortAll(); });
   ipcMain.on('ui:quit', (e) => { if (trusted(e)) app.quit(); });
   ipcMain.handle('ui:ready', (e) => (trusted(e) ? { handsOn, hasKey: !!process.env.GEMINI_API_KEY, platform: process.platform } : null));
+  ipcMain.handle('ui:set-key', (e, key) => {
+    if (!trusted(e)) return { ok: false, error: 'untrusted sender' };
+    try {
+      saveApiKey(key);
+      send('key-status', { hasKey: true });
+      showStatus('Key saved. Gemini is ready.');
+      return { ok: true };
+    } catch (err) { return { ok: false, error: err.message }; }
+  });
 
   ipcMain.handle('pc:guideTarget', safe((box, label) => pc.guideTarget(box, String(label || '')).box));
   ipcMain.handle('pc:openTarget', safe((t) => pc.openTarget(String(t))));

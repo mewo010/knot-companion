@@ -1,0 +1,43 @@
+name: Release Windows exe
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Verify syntax and intents
+        run: |
+          node --check main.js
+          node --check preload.js
+          node --check gemini-router.js
+          node --check pc-actions.js
+          node --check orb-canvas.js
+          node --check renderer.js
+          npm run test:intents
+
+      - name: Build and publish Windows exe
+        run: npx electron-builder --win --publish always
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

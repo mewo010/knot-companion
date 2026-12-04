@@ -8,6 +8,7 @@
     bar: $('bar'), input: $('input'), hands: $('hands'), quit: $('quit'),
     card: $('card'), cardText: $('card-text'), status: $('status'), tag: $('tag'),
     confirm: $('confirm'), cTitle: $('c-title'), cReason: $('c-reason'), allow: $('c-allow'), deny: $('c-deny'),
+    keyBtn: $('keybtn'), keyPanel: $('keypanel'), keyInput: $('key-input'), keySave: $('key-save'), keyNote: $('key-note'),
   };
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const show = (n) => n.classList.remove('hidden');
@@ -53,7 +54,7 @@
     setInteractive(true);
     setTimeout(() => el.input.focus(), 30);
   }
-  function hideBar() { barOpen = false; hide(el.bar); el.input.value = ''; }
+  function hideBar() { barOpen = false; hide(el.bar); el.input.value = ''; hideKeyPanel(); }
   function toggleBar() {
     if (barOpen) { hideBar(); api.setBarOpen(false); }
     else { api.setBarOpen(true); showBar(null); }
@@ -73,6 +74,43 @@
 
   el.hands.addEventListener('click', () => api.setHands(!handsOn));
   el.quit.addEventListener('click', () => api.quit());
+
+  /* ---- Gemini key panel: packaged builds have no .env to hand-edit ---- */
+  const KEY_NOTE = "Saved in this app's user data folder, never in Git.";
+  function showKeyPanel() {
+    show(el.keyPanel);
+    el.keyBtn.setAttribute('aria-expanded', 'true');
+    const r = el.bar.getBoundingClientRect();
+    placeNear(el.keyPanel, r.left, r.top + r.height, 8);
+    setInteractive(true);
+    setTimeout(() => el.keyInput.focus(), 30);
+  }
+  function hideKeyPanel() {
+    hide(el.keyPanel);
+    el.keyBtn.setAttribute('aria-expanded', 'false');
+    el.keyInput.value = '';
+    el.keyNote.classList.remove('bad');
+    el.keyNote.textContent = KEY_NOTE;
+  }
+  el.keyBtn.addEventListener('click', () => {
+    if (el.keyPanel.classList.contains('hidden')) showKeyPanel(); else hideKeyPanel();
+  });
+  el.keySave.addEventListener('click', async () => {
+    const res = await api.setKey(el.keyInput.value.trim());
+    if (res && res.ok) {
+      el.keyBtn.classList.remove('attn');
+      hideKeyPanel();
+      showStatus('Key saved. Gemini is ready.');
+      setInteractive(barOpen);
+    } else {
+      el.keyNote.classList.add('bad');
+      el.keyNote.textContent = (res && res.error) || 'Could not save the key.';
+    }
+  });
+  el.keyInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); el.keySave.click(); }
+    else if (e.key === 'Escape') { e.preventDefault(); hideKeyPanel(); }
+  });
   function renderHands(on) {
     handsOn = !!on;
     el.hands.textContent = handsOn ? 'Hands on' : 'Hands off';
@@ -166,11 +204,16 @@
     setInteractive(true);
   });
   api.on('confirm:hide', ({ id }) => { if (id === confirmId || confirmId == null) { confirmId = null; hide(el.confirm); } });
+  api.on('key-status', ({ hasKey }) => { el.keyBtn.classList.toggle('attn', !hasKey); });
 
   /* ---- boot ---- */
   try {
     const p = JSON.parse(localStorage.getItem('orbPos') || 'null');
     if (p) fx.snapOrb(p.fx * innerWidth, p.fy * innerHeight);
   } catch { /* first run */ }
-  api.ready().then((info) => { if (info) renderHands(info.handsOn); });
+  api.ready().then((info) => {
+    if (!info) return;
+    renderHands(info.handsOn);
+    el.keyBtn.classList.toggle('attn', !info.hasKey);
+  });
 })();

@@ -43,20 +43,20 @@ function sleep(ms, signal) {
 /* ───────────────────────── prompts ───────────────────────── */
 
 const SYSTEM_PROMPT = `You are "Knot", a compact on-screen companion for a Windows PC. Reply with ONE JSON object only:
-{"answer":"<=2 short sentences","target":null,"actions":[]}
-"target", when used, is {"box_2d":[ymin,xmin,ymax,xmax],"label":"<=4 words"}.
+{"mode":"guide"|"act"|"answer","reply":"<=2 short sentences","box_2d":[ymin,xmin,ymax,xmax]|null,"actions":[]}
 Rules:
-- Coordinates are integers normalized 0-1000 relative to the attached screenshot (0,0 is top-left).
-- Set "target" only when a visible UI element answers a "where" or "how do I" question and you are confident. Box it tightly. Never invent elements.
-- "actions" is only for Hands mode ON. Allowed: {"type":"open","target":"app, url or site"}, {"type":"type","text":"...","enter":false}, {"type":"hotkey","keys":"ctrl+l"}, {"type":"click","x":0-1000,"y":0-1000,"label":"element name"}. Max 6, in order, only what the user asked for. Never delete, send, pay or submit unless explicitly asked.
-- If Hands is OFF, return no actions; guide with "target" instead.
-- Be brief. No markdown.`;
+- "mode": "guide" when you point at something on screen, "act" when you are also clicking, typing or opening, "answer" for plain answers.
+- "box_2d" is [ymin,xmin,ymax,xmax]: integers normalized 0-1000 on the attached screenshot (0,0 is top-left). Box the element tightly. Use null when nothing on screen is relevant, and never invent elements.
+- "actions" is only for Hands mode ON. Allowed: {"type":"open","target":"app, url or file"}, {"type":"click","target":"element name","x":0-1000,"y":0-1000}, {"type":"type","text":"...","enter":false}, {"type":"hotkey","target":"ctrl+l"}. Max 6, in order, only what the user asked for. Never delete, send, pay or submit unless explicitly asked.
+- If Hands is OFF, return no actions; guide with "box_2d" instead.
+- Be brief, plain text in "reply", no markdown.`;
 
 function buildPrompt(question, { point, vision, hands }) {
   const lines = [`User request: ${question}`];
-  lines.push(vision ? 'A screenshot of the user\'s screen is attached.' : 'No screenshot is attached; "target" must be null.');
+  lines.push(vision ? 'A screenshot of the user\'s screen is attached.' : 'No screenshot is attached; "box_2d" must be null.');
   if (point) lines.push(`The user used point-and-ask with the cursor at x=${Math.round(point.x)}, y=${Math.round(point.y)} (0-1000 on the screenshot). Answer about what is under or near that spot.`);
   lines.push(hands ? 'Hands mode: ON (actions allowed).' : 'Hands mode: OFF (no actions).');
+  lines.push('Pick "mode" and fill "reply" before anything else; keep it under two sentences.');
   return lines.join('\n');
 }
 
@@ -186,26 +186,53 @@ function parseModelJson(text) {
   return { answer: raw.slice(0, 600) };
 }
 
+function boxOrNull(b) {
+  if (!Array.isArray(b) || b.length !== 4 || !b.every((n) => Number.isFinite(Number(n)))) return null;
+  const [y0, x0, y1, x1] = b.map((n) => Math.min(1000, Math.max(0, Number(n))));
+  if (x1 <= x0 || y1 <= y0) return null;
+  return [y0, x0, y1, x1];
+}
+
+/**
+ * Accepts the current contract {mode, reply, box_2d, actions} and the older
+ * {answer, target:{box_2d,label}, actions}; always returns the current shape.
+ */
 function normalizeResult(raw) {
-  const out = { answer: '', target: null, actions: [] };
+  const out = { mode: 'answer', reply: '', answer: '', box_2d: null, target: null, actions: [] };
   if (!raw || typeof raw !== 'object') return out;
-  out.answer = String(raw.answer ?? raw.text ?? '').slice(0, 600);
-  const b = raw.target && raw.target.box_2d;
-  if (Array.isArray(b) && b.length === 4 && b.every((n) => Number.isFinite(Number(n)))) {
-    const [y0, x0, y1, x1] = b.map((n) => Math.min(1000, Math.max(0, Number(n))));
-    if (x1 > x0 && y1 > y0) out.target = { box_2d: [y0, x0, y1, x1], label: String(raw.target.label || '').slice(0, 60) };
+  out.reply = String(raw.reply ?? raw.answer ?? raw.text ?? '').slice(0, 600);
+  out.answer = out.reply;
+  out.box_2d = boxOrNull(raw.box_2d) || boxOrNull(raw.target && raw.target.box_2d);
+  if (out.box_2d) {
+    out.target = {
+      box_2d: out.box_2d,
+      label: String((raw.target && raw.target.label) || raw.label || '').slice(0, 60),
+    };
   }
   if (Array.isArray(raw.actions)) {
     for (const a of raw.actions.slice(0, 6)) {
       if (!a || typeof a !== 'object') continue;
       if (a.type === 'open' && typeof a.target === 'string' && a.target) out.actions.push({ type: 'open', target: a.target.slice(0, 300) });
       else if (a.type === 'type' && typeof a.text === 'string' && a.text) out.actions.push({ type: 'type', text: a.text.slice(0, 1000), enter: !!a.enter });
-      else if (a.type === 'hotkey' && (typeof a.keys === 'string' || Array.isArray(a.keys))) out.actions.push({ type: 'hotkey', keys: a.keys });
-      else if (a.type === 'click' && Number.isFinite(Number(a.x)) && Number.isFinite(Number(a.y))) {
-        out.actions.push({ type: 'click', x: Number(a.x), y: Number(a.y), label: String(a.label || '').slice(0, 60), double: !!a.double });
+      else if (a.type === 'hotkey') {
+        const keys = a.keys ?? a.target;
+        if (typeof keys === 'string' || Array.isArray(keys)) out.actions.push({ type: 'hotkey', keys });
+      } else if (a.type === 'click') {
+        const box = boxOrNull(a.box_2d);
+        const x = Number.isFinite(Number(a.x)) ? Number(a.x) : box ? (box[1] + box[3]) / 2 : NaN;
+        const y = Number.isFinite(Number(a.y)) ? Number(a.y) : box ? (box[0] + box[2]) / 2 : NaN;
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          out.actions.push({
+            type: 'click', x: Math.min(1000, Math.max(0, x)), y: Math.min(1000, Math.max(0, y)),
+            label: String(a.label || a.target || '').slice(0, 60), double: !!a.double,
+          });
+        }
       }
     }
   }
+  const declared = ['guide', 'act', 'answer'].includes(raw.mode) ? raw.mode : null;
+  out.mode = declared || (out.actions.length ? 'act' : out.target ? 'guide' : 'answer');
+  if (out.mode === 'act' && !out.actions.length) out.mode = out.target ? 'guide' : 'answer';
   return out;
 }
 
@@ -367,7 +394,9 @@ class GeminiRouter extends EventEmitter {
     const order = this._order(kind, !!opts.complex);
     const est = Math.ceil(((opts.system || SYSTEM_PROMPT).length + (opts.prompt || '').length) / 4) + (opts.imageBase64 ? IMAGE_TOKENS : 0) + 300;
     const ctl = new AbortController(); this.controllers.add(ctl);
-    const deadline = Date.now() + 45000;
+    // Hard ceiling: vision must finish fast or fail visibly (the orb must never sit in "thinking").
+    const timeoutMs = Math.min(60000, Math.max(3000, Number(opts.timeoutMs) || (kind === 'vision' ? 15000 : 30000)));
+    const deadline = Date.now() + timeoutMs;
     const transient = new Map(); let lastErr = null;
     try {
       for (let round = 0; round < 8; round++) {
@@ -391,12 +420,15 @@ class GeminiRouter extends EventEmitter {
         const slot = this.guard.reserve(chosen.name, est);
         try {
           this.emit('event', { type: 'model', model: chosen.name, tier: chosen.tier });
-          const out = await this._call(chosen, opts, ctl);
+          const out = await this._call(chosen, opts, ctl, deadline);
           if (out.tokens) slot.n = out.tokens;
           this.guard.clearStrikes(chosen.name);
           return { ...out, model: chosen.name, tier: chosen.tier, parsed: normalizeResult(parseModelJson(out.text)) };
         } catch (err) {
           if (err.name === 'AbortError' || ctl.signal.aborted) throw new AbortedError();
+          if (err.name === 'TimeoutError' || err.timeout) {
+            throw new ApiError(`Gemini did not answer within ${Math.round(timeoutMs / 1000)}s`, 0, { timeout: true });
+          }
           lastErr = err;
           if (err.status === 429) {
             const strikes = this.guard.strike(chosen.name);
@@ -428,28 +460,47 @@ class GeminiRouter extends EventEmitter {
     }
   }
 
-  async _call(m, opts, ctl) {
+  async _call(m, opts, ctl, deadline) {
     const parts = [];
     if (opts.imageBase64) parts.push({ inlineData: { mimeType: 'image/jpeg', data: opts.imageBase64 } });
     parts.push({ text: opts.prompt });
-    const body = {
+    const vision = opts.kind === 'vision';
+    // Flash-class models answer vision fastest with thinking turned off; pro rejects a 0 budget.
+    const thinking = vision && m.tier !== 'pro';
+    const build = (withThinking) => ({
       systemInstruction: { parts: [{ text: opts.system || SYSTEM_PROMPT }] },
       contents: [{ role: 'user', parts }],
-      generationConfig: { temperature: 0.3, responseMimeType: 'application/json' },
+      generationConfig: withThinking
+        ? { temperature: 0.3, responseMimeType: 'application/json', thinkingConfig: { thinkingBudget: 0 } }
+        : { temperature: 0.3, responseMimeType: 'application/json' },
+    });
+    const remaining = Math.max(1500, Math.min(15000, (deadline || Date.now() + 15000) - Date.now()));
+
+    const post = async (body) => {
+      const timeoutSignal = AbortSignal.timeout(remaining);
+      const signal = AbortSignal.any ? AbortSignal.any([ctl.signal, timeoutSignal]) : timeoutSignal;
+      try {
+        return await fetch(`${API_BASE}/models/${m.name}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
+          body: JSON.stringify(body),
+          signal,
+        });
+      } catch (e) {
+        if (ctl.signal.aborted) throw new AbortedError();
+        if (timeoutSignal.aborted || e.name === 'TimeoutError' || e.name === 'AbortError') {
+          throw new ApiError('The vision request timed out', 0, { timeout: true });
+        }
+        throw new ApiError(`Network error: ${e.message}`, 0, { transient: true });
+      }
     };
-    let res;
-    try {
-      res = await fetch(`${API_BASE}/models/${m.name}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': this.apiKey },
-        body: JSON.stringify(body),
-        signal: AbortSignal.any([ctl.signal, AbortSignal.timeout(30000)]),
-      });
-    } catch (e) {
-      if (ctl.signal.aborted) throw new AbortedError();
-      throw new ApiError(`Network error: ${e.message}`, 0, { transient: true });
+
+    let res = await post(build(thinking));
+    let data = await res.json().catch(() => null);
+    if (!res.ok && res.status === 400 && thinking && /thinking/i.test(JSON.stringify(data || ''))) {
+      res = await post(build(false)); // model predates thinkingConfig
+      data = await res.json().catch(() => null);
     }
-    const data = await res.json().catch(() => null);
     if (!res.ok) throw toApiError(res.status, data);
     const cand = data && data.candidates && data.candidates[0];
     const text = cand && cand.content && Array.isArray(cand.content.parts) ? cand.content.parts.map((p) => p.text || '').join('') : '';
@@ -466,5 +517,5 @@ class GeminiRouter extends EventEmitter {
 module.exports = {
   GeminiRouter, AbortedError, RateLimitedError, ApiError,
   parseLocalIntent, parseCombo, isVisionQuery, isComplexQuery,
-  SYSTEM_PROMPT, buildPrompt, buildTiers, normalizeResult, parseModelJson,
+  SYSTEM_PROMPT, buildPrompt, buildTiers, normalizeResult, parseModelJson, boxOrNull,
 };

@@ -9,7 +9,7 @@ Read this before changing architecture, routing, canvas code, or anything that c
 - **Thread + lasso**: when guiding, a spring-physics thread stretches from the orb's edge to the target and draws an imperfect hand-drawn loop around it. Always click-through.
 - **Progressive guidance**: first ask about a target = thread + lasso + short reason. A repeat ask for the same target within 15 minutes = subtle pulsing ring only.
 - **Point-and-ask**: `Ctrl+Shift+T` marks the cursor, opens the bar next to it, answers in a compact card near the target.
-- **Hands**: typing, hotkeys, opening apps/URLs, clicking. Off by default, gated by a toggle, risky actions need a confirmation badge.
+- **Hands**: typing, hotkeys, opening apps/URLs/files, clicking. **On at launch for safe actions**; destructive or ambiguous actions still need a confirmation badge. `Ctrl+Alt+H` toggles it off instantly.
 
 ## 2. Folder structure
 
@@ -72,7 +72,9 @@ Hotkeys are throttled (leading edge, 300-600 ms).
 
 **Never** poll screenshots or call Gemini in a loop. Calls happen only on explicit submit or hotkey.
 
-Model output contract: one JSON object `{answer, target: {box_2d:[ymin,xmin,ymax,xmax], label} | null, actions: []}`, coordinates normalized 0-1000 relative to the screenshot. Always passed through `normalizeResult`; actions are whitelisted (`open`, `type`, `hotkey`, `click`), max 6.
+Model output contract: one JSON object `{mode: "guide"|"act"|"answer", reply, box_2d: [ymin,xmin,ymax,xmax] | null, actions: []}`, coordinates normalized 0-1000 relative to the screenshot. Always passed through `normalizeResult` (which still accepts the older `{answer, target}` shape); actions are whitelisted (`open`, `type`, `hotkey`, `click`), max 6.
+
+Vision calls are hard-bounded at 15 s (`timeoutMs`), flash-class models run with `thinkingBudget: 0`, and the per-fetch abort is capped at 15 s, so the orb can never sit in `thinking`.
 
 ## 6. Canvas standards (`orb-canvas.js`)
 
@@ -92,8 +94,8 @@ Model output contract: one JSON object `{answer, target: {box_2d:[ymin,xmin,ymax
 
 ## 8. Screen capture and coordinates
 
-- `desktopCapturer.getSources({types:['screen'], thumbnailSize: size*scaleFactor})`, source matched by `display_id`.
-- Overlay is excluded with `setContentProtection(true)` and also set to opacity 0 for ~90 ms around the grab (older Windows builds). Gemini must never see the orb or thread.
+- `desktopCapturer.getSources({types:['screen'], thumbnailSize: size*scaleFactor})`, source matched by `display_id`, falling back to `sources[0]`. Empty thumbnails throw instead of sending a black frame.
+- The overlay is hidden with `setOpacity(0)` for ~50 ms around the grab and restored in a `finally`. Do **not** rely on `setContentProtection(true)`: on Windows it can black-frame a transparent window. Gemini must never see the orb or thread.
 - Mapping: normalized `[0-1000]` -> `display.bounds` (DIP) -> lasso draws in window-local DIP. Clicks convert DIP -> physical with `screen.dipToScreenPoint`, which handles 125%/150% scaling and mixed-DPI monitors. The PowerShell host sets per-monitor-v2 DPI awareness so `SetCursorPos` takes physical pixels.
 
 ## 9. PC control ("Hands") and guardrails
@@ -104,7 +106,8 @@ IPC actions (all go through the same gate): `guideTarget(box, label)`, `openTarg
 
 **Rules. Do not weaken them.**
 
-1. Hands is **off at every launch**. Any Hands action while off asks "turn Hands on?" first.
+1. Hands is **on at every launch** for safe actions (open app/file/URL, click, type without Enter). Safe actions run without a prompt; risky ones still need an Allow click. When Hands is off, any action asks "turn Hands on?" first.
+   - `openTarget` resolution order: URL -> real path on disk -> Start Menu `.lnk` index -> Store app (`Get-StartApps` -> `explorer.exe shell:AppsFolder\<AppID>`) -> built-in app map (`ms-settings:`, `calc`, `notepad`, `explorer`, `wt`) -> `Start-Process` fallback. Shortcuts and Store apps count as safe; executables and shell tools still ask.
 2. `guideTarget` (visual only) never needs Hands.
 3. These always need an Allow click (20 s timeout = deny):
    - opening `cmd`, `powershell`, `pwsh`, `wt`, `regedit`, `wscript`, `diskpart`, any executable name or file path, any non-web URI

@@ -2,15 +2,54 @@
   "name": "orb-companion",
   "version": "1.0.0",
   "description": "Windows AI screen companion: floating orb, stretched lasso guidance, Gemini routing, safe Hands mode",
+  "author": "mewo010",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
     "check": "node --check main.js && node --check preload.js && node --check gemini-router.js && node --check pc-actions.js && node --check orb-canvas.js && node --check renderer.js",
-    "test:intents": "node -e \"const r=require('./gemini-router');for(const s of ['open chrome','type hello and press enter','volume up 20','press ctrl+shift+t','search for cats','what is photosynthesis'])console.log(s,'=>',JSON.stringify(r.parseLocalIntent(s)))\""
+    "test:intents": "node -e \"const r=require('./gemini-router');for(const s of ['open chrome','type hello and press enter','volume up 20','press ctrl+shift+t','search for cats','what is photosynthesis'])console.log(s,'=>',JSON.stringify(r.parseLocalIntent(s)))\"",
+    "dist": "electron-builder --win --publish never",
+    "release": "electron-builder --win --publish always"
   },
   "devDependencies": {
-    "electron": "^33.2.0"
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.knot.companion",
+    "productName": "Knot Companion",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "**/*",
+      "!dist/**",
+      "!node_modules/**/{test,__tests__,tests,example,examples,docs}/**",
+      "!.env",
+      "!.env.*",
+      "!.github/**",
+      "!**/*.map"
+    ],
+    "win": {
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-portable.exe"
+    },
+    "publish": [
+      { "provider": "github", "releaseType": "release" }
+    ]
   },
   "license": "MIT"
 }

@@ -6,7 +6,10 @@
  * powershell.exe spawn. Abort kills the host (stops typing/clicking instantly) and respawns it.
  */
 const { screen, shell, globalShortcut } = require('electron');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 const { parseCombo } = require('./gemini-router');
 
 class AbortError extends Error { constructor(m = 'Aborted') { super(m); this.name = 'AbortError'; } }
@@ -206,17 +209,143 @@ const APPS = {
   camera: 'microsoft.windows.camera:', clock: 'ms-clock:', 'microsoft store': 'ms-windows-store:', store: 'ms-windows-store:',
 };
 
-function resolveOpenTarget(raw) {
+const EXEC_EXT = /\.(exe|bat|cmd|ps1|vbs|msi|scr|reg|js|jar|com|pif)$/i;
+const WEB_TLD = /\.(com|org|net|io|dev|ai|co|app|gg|tv|me|info|xyz|site|us|uk|ca|de|fr|jp|in|au|nl|se|no|es|it|br|ru|cn|edu|gov|mil|ly|so|sh|to|cc|fm|online|store|tech|pro|link|page|blog|wiki)(\/|$)/i;
+
+const START_MENU_DIRS = () => [
+  path.join(process.env.ProgramData || 'C:\\ProgramData', 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+  path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs'),
+];
+const USER_DIRS = () => ['Desktop', 'Downloads', 'Documents']
+  .map((d) => path.join(process.env.USERPROFILE || os.homedir(), d));
+const slug = (s) => String(s || '')
+  .toLowerCase()
+  .replace(/\.(lnk|url|appref-ms)$/i, '')
+  .replace(/[^a-z0-9]+/g, ' ')
+  .trim();
+
+function walkDir(dir, out, depth = 0) {
+  if (depth > 4) return;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) walkDir(full, out, depth + 1);
+    else out.push(full);
+  }
+}
+
+/** Windows Store / UWP apps are only listed by Get-StartApps. */
+function loadStartApps() {
+  if (process.platform !== 'win32') return Promise.resolve([]);
+  return new Promise((resolve) => {
+    execFile('powershell.exe',
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        '[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress'],
+      { windowsHide: true, timeout: 20000, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve([]);
+        try {
+          const parsed = JSON.parse(String(stdout).trim());
+          return resolve(Array.isArray(parsed) ? parsed : [parsed]);
+        } catch { resolve([]); }
+      });
+  });
+}
+
+/**
+ * Built once at startup so "discord", "spotify", "steam" or "my report.pdf" resolve
+ * without guessing: Start Menu shortcuts, Store apps, Desktop/Downloads/Documents files.
+ */
+class AppIndex {
+  constructor() { this.menu = new Map(); this.uwp = new Map(); this.files = new Map(); this.building = null; }
+
+  build() {
+    if (this.building) return this.building;
+    this.building = (async () => {
+      const shortcuts = [];
+      for (const dir of START_MENU_DIRS()) walkDir(dir, shortcuts);
+      for (const full of shortcuts) {
+        if (!/\.(lnk|appref-ms)$/i.test(full)) continue;
+        const key = slug(path.basename(full));
+        if (key && !this.menu.has(key)) {
+          this.menu.set(key, { kind: 'shortcut', value: full, label: path.basename(full, path.extname(full)) });
+        }
+      }
+      for (const dir of USER_DIRS()) {
+        let entries = [];
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+        for (const e of entries) {
+          const key = slug(e.name);
+          if (key && !this.files.has(key)) {
+            this.files.set(key, { kind: e.isDirectory() ? 'path' : 'file', value: path.join(dir, e.name), label: e.name });
+          }
+        }
+      }
+      const apps = await loadStartApps();
+      for (const a of apps) {
+        const key = slug(a && a.Name);
+        if (key && a.AppID && !this.uwp.has(key)) {
+          this.uwp.set(key, { kind: 'uwp', value: String(a.AppID), label: String(a.Name) });
+        }
+      }
+      return this;
+    })().catch(() => this);
+    return this.building;
+  }
+
+  lookup(raw) {
+    const q = slug(raw);
+    if (!q) return null;
+    for (const table of [this.menu, this.uwp, this.files]) {
+      if (table.has(q)) return table.get(q);
+      for (const [k, v] of table) if (k.startsWith(q)) return v;
+      for (const [k, v] of table) if (k.includes(q)) return v;
+    }
+    return null;
+  }
+}
+
+function resolveOpenTarget(raw, index) {
   const t = String(raw || '').trim().replace(/^["'“”]+|["'“”]+$/g, '');
   if (!t) throw new Error('Nothing to open');
   const key = t.toLowerCase().replace(/^(?:the|my|a)\s+/, '').replace(/\s+(?:app|application|program|website|site)$/, '');
   if (/^https?:\/\//i.test(t)) return { kind: 'url', value: t, label: trunc(t, 48) };
-  if (SITES[key]) return { kind: 'url', value: SITES[key], label: key };
-  if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t) && !/\.(exe|bat|cmd|ps1|vbs|msi|lnk|js|scr|reg)$/i.test(t)) return { kind: 'url', value: `https://${t}`, label: t };
   if (/^[a-z]:\\|^\\\\/i.test(t)) return { kind: 'path', value: t, label: trunc(t, 48) };
-  if (/^[a-z][a-z0-9+.-]+:/i.test(t)) return { kind: 'uri', value: t, label: trunc(t, 48) };
+
+  // A real file or folder wins over everything that could look like a domain.
+  const onDisk = [t, ...USER_DIRS().map((d) => path.join(d, t))]
+    .find((p) => { try { return fs.existsSync(p); } catch { return false; } });
+  if (onDisk) return { kind: 'path', value: onDisk, label: path.basename(onDisk) };
+
+  if (SITES[key]) return { kind: 'url', value: SITES[key], label: key };
+  if (!/\s/.test(t) && WEB_TLD.test(t)) return { kind: 'url', value: `https://${t}`, label: t };
+  if (index) {
+    const hit = index.lookup(key) || index.lookup(t);
+    if (hit) return { ...hit, label: trunc(hit.label || key, 48) };
+  }
   if (APPS[key]) return { kind: 'app', value: APPS[key], label: key };
+  if (/^[a-z][a-z0-9+.-]+:/i.test(t)) return { kind: 'uri', value: t, label: trunc(t, 48) };
+  if (!/^[\w .&'()+-]+$/.test(t)) throw new Error('That name has characters Windows cannot launch');
   return { kind: 'app', value: t, label: t };
+}
+
+/** Launches an already-resolved target. `app` names still go through the PowerShell host. */
+async function launchResolved(res) {
+  if (res.kind === 'url' || res.kind === 'uri') { await shell.openExternal(res.value); return; }
+  if (res.kind === 'shortcut' || res.kind === 'path' || res.kind === 'file') {
+    const err = await shell.openPath(res.value);
+    if (err) throw new Error(err);
+    return;
+  }
+  if (res.kind === 'uwp') {
+    const child = spawn('explorer.exe', [`shell:AppsFolder\\${res.value}`], { windowsHide: true, stdio: 'ignore', detached: true });
+    child.on('error', () => {});
+    child.unref();
+    await sleep(150);
+    return;
+  }
+  throw new Error(`Do not know how to open ${res.value}`);
 }
 
 /** Normalized 0-1000 point/box -> display-local DIP and global DIP. */
@@ -234,6 +363,28 @@ function normBox(box) {
   return { x0: Math.min(x0, x1), y0: Math.min(y0, y1), x1: Math.max(x0, x1), y1: Math.max(y0, y1) };
 }
 
+/**
+ * Normalized 0-1000 box -> window-local DIP (what the canvas draws), global DIP (multi-monitor)
+ * and physical pixels (per-monitor DPI). Gemini's screenshot is the full display, so the mapping
+ * is display-relative and never cursor-relative.
+ */
+function normBoxToScreen(display, box) {
+  const nb = normBox(box);
+  const b = display.bounds;
+  const local = {
+    x: (nb.x0 / 1000) * b.width, y: (nb.y0 / 1000) * b.height,
+    w: Math.max(8, ((nb.x1 - nb.x0) / 1000) * b.width), h: Math.max(8, ((nb.y1 - nb.y0) / 1000) * b.height),
+  };
+  const global = { x: b.x + local.x, y: b.y + local.y, w: local.w, h: local.h };
+  let physical = null;
+  try {
+    const topLeft = screen.dipToScreenPoint({ x: Math.round(global.x), y: Math.round(global.y) });
+    const bottomRight = screen.dipToScreenPoint({ x: Math.round(global.x + local.w), y: Math.round(global.y + local.h) });
+    physical = { x: topLeft.x, y: topLeft.y, w: bottomRight.x - topLeft.x, h: bottomRight.y - topLeft.y };
+  } catch { physical = null; }
+  return { local, global, physical, scaleFactor: display.scaleFactor || 1 };
+}
+
 /* ───────────────────────── safety classification ───────────────────────── */
 
 const RISKY_APPS = /^(cmd|powershell|powershell_ise|pwsh|wt|regedit|mshta|wscript|cscript|msiexec|diskpart|taskkill|shutdown|bash|wsl)(\.exe)?$/i;
@@ -244,9 +395,16 @@ function classifyRisk(a) {
   switch (a.type) {
     case 'open': {
       const r = a.res;
-      if (r.kind === 'path') return 'launches a program or file by path';
-      if (r.kind === 'uri' && !/^(ms-|microsoft\.)/i.test(r.value)) return 'opens a non-web link';
-      if (r.kind === 'app' && (RISKY_APPS.test(r.value) || /\.\w{2,4}$/.test(r.value))) return 'opens a command shell, system tool or executable';
+      const v = String(r.value || '');
+      if (r.kind === 'url' || r.kind === 'uwp') return null;
+      if (r.kind === 'uri') return /^(ms-|microsoft\.)/i.test(v) ? null : 'opens a non-web link';
+      if (r.kind === 'path' || r.kind === 'file') return EXEC_EXT.test(v) ? 'launches an executable file' : null;
+      if (r.kind === 'shortcut') {
+        const base = path.basename(v).replace(/\.(lnk|appref-ms)$/i, '');
+        return RISKY_APPS.test(base) || /(command prompt|powershell|registry editor|disk|terminal)/i.test(base)
+          ? 'opens a command shell or system tool' : null;
+      }
+      if (r.kind === 'app') return (RISKY_APPS.test(v) || /\.\w{2,4}$/.test(v)) ? 'opens a command shell, system tool or executable' : null;
       return null;
     }
     case 'type':
@@ -273,6 +431,7 @@ function classifyRisk(a) {
  */
 function createPcActions(ctx) {
   const host = new PsHost();
+  const apps = new AppIndex();
   let epoch = 0; let chain = Promise.resolve(); let depth = 0; let escOn = false;
   const history = new Map();
   const assertEpoch = (e) => { if (e !== epoch) throw new AbortError(); };
@@ -321,11 +480,9 @@ function createPcActions(ctx) {
 
   function guideTarget(box, label = '', opts = {}) {
     const display = opts.display || ctx.getDisplay();
-    const nb = normBox(box); const b = display.bounds;
-    const local = {
-      x: (nb.x0 / 1000) * b.width, y: (nb.y0 / 1000) * b.height,
-      w: Math.max(8, ((nb.x1 - nb.x0) / 1000) * b.width), h: Math.max(8, ((nb.y1 - nb.y0) / 1000) * b.height),
-    };
+    const nb = normBox(box);
+    const geom = normBoxToScreen(display, box);
+    const local = geom.local;
     ctx.ensureOverlayOn(display);
     // Progressive guidance: first ask = thread + lasso, repeat of the same target = subtle ring.
     const key = String(label || `${Math.round(nb.x0 / 50)}:${Math.round(nb.y0 / 50)}`).toLowerCase().trim();
@@ -334,15 +491,17 @@ function createPcActions(ctx) {
     history.set(key, { t: now, n: (prev ? prev.n : 0) + 1 });
     if (history.size > 100) history.delete(history.keys().next().value);
     ctx.sendOverlay('guide', { box: local, label: String(label || ''), mode });
-    return { box: local, mode, global: { x: b.x + local.x, y: b.y + local.y, w: local.w, h: local.h } };
+    return { box: local, mode, global: geom.global, physical: geom.physical, scaleFactor: geom.scaleFactor };
   }
 
   async function openTarget(target) {
-    const res = resolveOpenTarget(target);
+    await apps.build().catch(() => {});
+    const res = resolveOpenTarget(target, apps);
     const action = { type: 'open', res, summary: `Open ${res.label}` };
     return perform(action, async (e) => {
-      if (res.kind === 'url' && /^https?:/i.test(res.value)) { await shell.openExternal(res.value); return; }
-      await host.send('open', { b64: b64(res.value) }); assertEpoch(e);
+      if (res.kind === 'app') { await host.send('open', { b64: b64(res.value) }); assertEpoch(e); return; }
+      await launchResolved(res);
+      assertEpoch(e);
     });
   }
 
@@ -403,10 +562,17 @@ function createPcActions(ctx) {
       setTimeout(() => { host.send('release').catch(() => {}); }, 60);
     }
   }
-  function warm() { if (process.platform === 'win32') host.start(); }
+  function warm() {
+    if (process.platform !== 'win32') return;
+    apps.build().catch(() => {});
+    host.start();
+  }
   function shutdown() { host.kill(); if (escOn) { try { globalShortcut.unregister('Escape'); } catch { /* ignore */ } } }
 
-  return { guideTarget, openTarget, typeText, pressHotkey, clickAt, abort, warm, shutdown, resolveOpenTarget, classifyRisk };
+  return { guideTarget, openTarget, typeText, pressHotkey, clickAt, abort, warm, shutdown, resolveOpenTarget, classifyRisk, apps };
 }
 
-module.exports = { createPcActions, resolveOpenTarget, classifyRisk, AbortError, DeniedError, dipFromNorm, normBox };
+module.exports = {
+  createPcActions, resolveOpenTarget, classifyRisk, launchResolved, AppIndex,
+  AbortError, DeniedError, dipFromNorm, normBox, normBoxToScreen,
+};
