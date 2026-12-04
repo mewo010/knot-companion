@@ -1,0 +1,86 @@
+:root {
+  --ink: #eef1f7;
+  --ink-dim: #a9b0c2;
+  --glass: rgba(20, 22, 33, 0.86);
+  --edge: rgba(255, 255, 255, 0.12);
+  --accent: #7aa2ff;
+  --warn: #ffb840;
+  --danger: #ff7f6e;
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; width: 100%; height: 100%; overflow: hidden;
+  background: transparent; color: var(--ink); font: 14px/1.4 var(--font);
+  user-select: none; -webkit-user-select: none;
+}
+canvas#fx { position: fixed; inset: 0; pointer-events: none; }
+.hidden { display: none !important; }
+
+/* Every floating panel is an explicit hit target; everything else stays click-through. */
+.bar, .card, .confirm, .status, .tag {
+  position: fixed; background: var(--glass); border: 1px solid var(--edge);
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.38);
+}
+
+.bar {
+  display: flex; align-items: center; gap: 8px; width: 440px; padding: 7px 8px 7px 16px;
+  border-radius: 999px; animation: pop 140ms ease-out;
+}
+.bar input {
+  flex: 1; min-width: 0; background: transparent; border: 0; outline: 0;
+  color: var(--ink); font: inherit; font-size: 15px; user-select: text; -webkit-user-select: text;
+}
+.bar input::placeholder { color: var(--ink-dim); }
+
+.chip {
+  border: 1px solid var(--edge); background: rgba(255, 255, 255, 0.06); color: var(--ink-dim);
+  border-radius: 999px; padding: 5px 12px; font: inherit; font-size: 12.5px; cursor: pointer;
+}
+.chip.on { color: #1a1205; background: var(--warn); border-color: transparent; font-weight: 600; }
+.icon {
+  width: 28px; height: 28px; border-radius: 50%; border: 0; background: transparent;
+  color: var(--ink-dim); font-size: 18px; line-height: 1; cursor: pointer;
+}
+.icon:hover, .chip:hover { background: rgba(255, 255, 255, 0.14); color: var(--ink); }
+.chip.on:hover { background: #ffc766; color: #1a1205; }
+.bar button:focus-visible, .confirm button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.card {
+  max-width: 340px; padding: 12px 15px; border-radius: 14px; cursor: pointer; animation: pop 160ms ease-out;
+}
+#card-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.status {
+  padding: 5px 11px; border-radius: 999px; font-size: 12.5px; color: var(--ink-dim);
+  pointer-events: none; animation: pop 120ms ease-out;
+}
+.tag {
+  padding: 3px 10px; border-radius: 8px; font-size: 12.5px; font-style: italic; pointer-events: none;
+  border-color: rgba(122, 162, 255, 0.5);
+}
+
+.confirm {
+  width: 330px; padding: 14px 16px 16px; border-radius: 14px; border-color: rgba(255, 184, 64, 0.55);
+  overflow: hidden; animation: pop 140ms ease-out;
+}
+.c-title { font-weight: 600; overflow-wrap: anywhere; }
+.c-reason { margin-top: 4px; font-size: 12.5px; color: var(--warn); }
+.c-row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.c-row button {
+  border: 1px solid var(--edge); background: rgba(255, 255, 255, 0.07); color: var(--ink);
+  border-radius: 9px; padding: 6px 16px; font: inherit; cursor: pointer;
+}
+.c-row button.primary { background: var(--warn); color: #1a1205; border-color: transparent; font-weight: 600; }
+.c-row button:hover { filter: brightness(1.15); }
+.c-timer { position: absolute; left: 0; bottom: 0; height: 3px; width: 100%; background: var(--warn); transform-origin: left; }
+.confirm.run .c-timer { animation: drain 20s linear forwards; }
+
+@keyframes pop { from { opacity: 0; transform: translateY(4px) scale(0.98); } to { opacity: 1; transform: none; } }
+@keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .bar, .card, .status, .confirm { animation: none; }
+  .confirm.run .c-timer { animation: none; }
+}

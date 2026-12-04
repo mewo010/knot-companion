@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+  <title>Orb</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <canvas id="fx"></canvas>
+
+  <div id="tag" class="tag hidden"></div>
+  <div id="status" class="status hidden"></div>
+
+  <div id="card" class="card hidden" data-hit>
+    <div id="card-text"></div>
+  </div>
+
+  <div id="bar" class="bar hidden" data-hit>
+    <input id="input" type="text" autocomplete="off" spellcheck="false" placeholder="Ask, point, or give a command">
+    <button id="hands" class="chip" type="button" title="Toggle Hands (Ctrl+Alt+H)" aria-pressed="false">Hands off</button>
+    <button id="quit" class="icon" type="button" title="Quit (Ctrl+Alt+Q)" aria-label="Quit">&times;</button>
+  </div>
+
+  <div id="confirm" class="confirm hidden" data-hit role="alertdialog" aria-labelledby="c-title">
+    <div class="c-title" id="c-title"></div>
+    <div class="c-reason" id="c-reason"></div>
+    <div class="c-row">
+      <button id="c-deny" type="button">Deny</button>
+      <button id="c-allow" type="button" class="primary">Allow</button>
+    </div>
+    <div class="c-timer"></div>
+  </div>
+
+  <script src="orb-canvas.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>
