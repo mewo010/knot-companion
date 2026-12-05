@@ -41,12 +41,25 @@ function loadEnvFile() {
   }
 }
 
+/** Undoes the wrapping people pick up when copying a key: quotes, spaces, "GEMINI_API_KEY=", "Bearer". */
+function cleanApiKey(raw) {
+  return String(raw || '')
+    .replace(/[\u200b-\u200d\ufeff]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/^[\s"'`]+|[\s"'`]+$/g, '')
+    .replace(/^(?:GEMINI_API_KEY|GOOGLE_API_KEY|API_KEY|KEY)[=:]/i, '')
+    .replace(/^Bearer/i, '')
+    .replace(/["'`]/g, '');
+}
+
 /** Saves a key typed in the UI so the packaged .exe works without a hand-made .env. */
 function saveApiKey(raw) {
-  const key = String(raw || '').replace(/\s+/g, '');
-  if (key.length < 20 || !/^[A-Za-z0-9_-]+$/.test(key)) {
-    throw new Error('That does not look like a Gemini API key.');
-  }
+  const key = cleanApiKey(raw);
+  // Shape only: classic AIza... keys and the newer AQ.Ab8RN... keys both pass.
+  // Gemini itself says whether the key is valid; rejecting it here would only guess wrong.
+  if (!key) throw new Error('Paste your Gemini API key first.');
+  if (key.length < 20) throw new Error(`That key is too short (${key.length} characters). Copy the whole key from aistudio.google.com/apikey.`);
+  if (!/^[\x21-\x7e]+$/.test(key)) throw new Error('That key has spaces or unusual characters. Copy it again from aistudio.google.com/apikey.');
   const file = path.join(app.getPath('userData'), '.env');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `GEMINI_API_KEY=${key}\n`, 'utf8');

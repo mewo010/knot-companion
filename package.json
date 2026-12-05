@@ -1,6 +1,6 @@
 {
   "name": "orb-companion",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Windows AI screen companion: floating orb, stretched lasso guidance, Gemini routing, safe Hands mode",
   "author": "mewo010",
   "repository": {
