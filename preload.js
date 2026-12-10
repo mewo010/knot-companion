@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 const CHANNELS = new Set([
   'state', 'guide', 'clear-guide', 'card', 'card:hide', 'status', 'hands', 'display',
   'bar:open', 'bar:close', 'confirm:show', 'confirm:hide', 'key-status',
+  'settings:open', 'settings:changed',
 ]);
 
 contextBridge.exposeInMainWorld('companion', {
@@ -17,6 +18,13 @@ contextBridge.exposeInMainWorld('companion', {
   quit: () => ipcRenderer.send('ui:quit'),
   ready: () => ipcRenderer.invoke('ui:ready'),
   setKey: (key) => ipcRenderer.invoke('ui:set-key', String(key || '')),
+
+  // Settings: the global bar shortcut lives in userData/settings.json
+  getSettings: () => ipcRenderer.invoke('settings:get'),
+  setShortcut: (acc) => ipcRenderer.invoke('settings:set-shortcut', String(acc || '')),
+  resetShortcut: () => ipcRenderer.invoke('settings:reset-shortcut'),
+  recordStart: () => ipcRenderer.send('settings:record-start'),
+  recordStop: () => ipcRenderer.send('settings:record-stop'),
 
   // PC actions (all pass through the main-process Hands toggle + risk confirmation)
   guideTarget: (box, label) => ipcRenderer.invoke('pc:guideTarget', box, label),

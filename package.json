@@ -1,6 +1,6 @@
 {
   "name": "orb-companion",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Windows AI screen companion: floating orb, stretched lasso guidance, Gemini routing, safe Hands mode",
   "author": "mewo010",
   "repository": {
@@ -12,7 +12,7 @@
     "start": "electron .",
     "dev": "electron . --dev",
     "check": "node --check main.js && node --check preload.js && node --check gemini-router.js && node --check pc-actions.js && node --check orb-canvas.js && node --check renderer.js",
-    "test:intents": "node -e \"const r=require('./gemini-router');for(const s of ['open chrome','type hello and press enter','volume up 20','press ctrl+shift+t','search for cats','what is photosynthesis'])console.log(s,'=>',JSON.stringify(r.parseLocalIntent(s)))\"",
+    "test:intents": "node -e \"const r=require('./gemini-router');for(const s of ['open chrome','type hello and press enter','volume up 20','press ctrl+shift+t','search for cats','what is photosynthesis','play blinding lights on spotify','play bohemian rhapsody on youtube','play blinding lights','spotify play mr brightside'])console.log(s,'=>',JSON.stringify(r.parseLocalIntent(s)))\"",
     "dist": "electron-builder --win --publish never",
     "release": "electron-builder --win --publish always"
   },

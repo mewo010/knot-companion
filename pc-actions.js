@@ -28,6 +28,8 @@ public static class NativeIO {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
 }
 '@
 try { [NativeIO]::SetProcessDpiAwarenessContext([IntPtr]::new(-4)) | Out-Null } catch { try { [NativeIO]::SetProcessDPIAware() | Out-Null } catch {} }
@@ -103,6 +105,13 @@ while ($true) {
         if ($null -ne $prev) { try { [System.Windows.Forms.Clipboard]::SetText($prev) } catch {} }
       }
       'open' { Start-Process -FilePath (Dec $c.b64) }
+      'focus' {
+        $p = @(Get-Process -Name ([string]$c.name) -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }) | Select-Object -First 1
+        if ($null -eq $p) { throw ([string]$c.name + ' window not found') }
+        [void][NativeIO]::ShowWindow($p.MainWindowHandle, 9)
+        [void][NativeIO]::SetForegroundWindow($p.MainWindowHandle)
+        Start-Sleep -Milliseconds 200
+      }
     }
     Write-Output ('{"id":' + $id + ',"ok":true}')
   } catch {
@@ -418,6 +427,8 @@ function classifyRisk(a) {
       return null;
     case 'click':
       return RISKY_LABEL.test(a.label || '') ? `"${a.label}" looks destructive or sends something` : null;
+    case 'play_media':
+      return null; // opens a song in the browser or the Spotify app: safe
     default:
       return null;
   }
@@ -549,6 +560,54 @@ function createPcActions(ctx) {
     });
   }
 
+  /* ---- music: YouTube direct play, Spotify desktop play ---- */
+
+  const YT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+  /** Reads the first video id out of the YouTube results page. 5 s cap; null means "fall back to the search page". */
+  async function findYouTubeVideoId(query) {
+    try {
+      const res = await fetch(`https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`, {
+        headers: { 'User-Agent': YT_UA, 'Accept-Language': 'en-US,en;q=0.9' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return null;
+      const html = await res.text();
+      const m = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+      return m ? m[1] : null;
+    } catch { return null; }
+  }
+
+  /**
+   * YouTube: resolve the top result and open /watch?v=...&autoplay=1 so it starts playing.
+   * Spotify: spotify:search:<query> opens the desktop client on the results, then focus + Enter
+   * starts the top track. Enter is only sent when the Spotify window was actually focused.
+   */
+  async function playMedia(platform, query) {
+    const q = String(query || '').trim();
+    if (!q) throw new Error('Nothing to play');
+    if (q.length > 160) throw new Error('That song name is too long');
+    const p = /spotify/i.test(String(platform || '')) ? 'spotify' : 'youtube';
+    const action = { type: 'play_media', platform: p, query: q, summary: `Play "${trunc(q, 40)}" on ${p === 'spotify' ? 'Spotify' : 'YouTube'}` };
+    return perform(action, async (e) => {
+      if (p === 'spotify') {
+        try { await shell.openExternal(`spotify:search:${encodeURIComponent(q)}`); }
+        catch { await shell.openExternal(`https://open.spotify.com/search/${encodeURIComponent(q)}`); }
+        await sleep(1200); assertEpoch(e); // let the client render the results
+        let focused = false;
+        try { await host.send('focus', { name: 'spotify' }, 6000); focused = true; } catch { focused = false; }
+        assertEpoch(e);
+        if (focused) { await sleep(150); await host.send('keys', { keys: keyObjs(['enter']) }); }
+        return;
+      }
+      const id = await findYouTubeVideoId(q);
+      assertEpoch(e);
+      await shell.openExternal(id
+        ? `https://www.youtube.com/watch?v=${id}&autoplay=1`
+        : `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`);
+    });
+  }
+
   /* ---- lifecycle ---- */
 
   function abort() {
@@ -569,7 +628,7 @@ function createPcActions(ctx) {
   }
   function shutdown() { host.kill(); if (escOn) { try { globalShortcut.unregister('Escape'); } catch { /* ignore */ } } }
 
-  return { guideTarget, openTarget, typeText, pressHotkey, clickAt, abort, warm, shutdown, resolveOpenTarget, classifyRisk, apps };
+  return { guideTarget, openTarget, typeText, pressHotkey, clickAt, playMedia, findYouTubeVideoId, abort, warm, shutdown, resolveOpenTarget, classifyRisk, apps };
 }
 
 module.exports = {

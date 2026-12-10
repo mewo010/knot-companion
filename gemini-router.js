@@ -47,7 +47,8 @@ const SYSTEM_PROMPT = `You are "Knot", a compact on-screen companion for a Windo
 Rules:
 - "mode": "guide" when you point at something on screen, "act" when you are also clicking, typing or opening, "answer" for plain answers.
 - "box_2d" is [ymin,xmin,ymax,xmax]: integers normalized 0-1000 on the attached screenshot (0,0 is top-left). Box the element tightly. Use null when nothing on screen is relevant, and never invent elements.
-- "actions" is only for Hands mode ON. Allowed: {"type":"open","target":"app, url or file"}, {"type":"click","target":"element name","x":0-1000,"y":0-1000}, {"type":"type","text":"...","enter":false}, {"type":"hotkey","target":"ctrl+l"}. Max 6, in order, only what the user asked for. Never delete, send, pay or submit unless explicitly asked.
+- "actions" is only for Hands mode ON. Allowed: {"type":"open","target":"app, url or file"}, {"type":"play_media","platform":"youtube"|"spotify","query":"song or artist"}, {"type":"click","target":"element name","x":0-1000,"y":0-1000}, {"type":"type","text":"...","enter":false}, {"type":"hotkey","target":"ctrl+l"}. Max 6, in order, only what the user asked for. Never delete, send, pay or submit unless explicitly asked.
+- To play a song, use "play_media" with "platform" youtube (the default) or spotify, and put the song and artist in "query". Do not open a search page for music.
 - If Hands is OFF, return no actions; guide with "box_2d" instead.
 - Be brief, plain text in "reply", no markdown.`;
 
@@ -98,6 +99,8 @@ function parseCombo(input) {
 
 /* ───────────────────────── local fast path ───────────────────────── */
 
+const truncQuery = (s) => (s.length > 34 ? s.slice(0, 33) + '…' : s);
+
 const KNOWN_SITE = /^(youtube|google|gmail|github|reddit|twitter|x|facebook|instagram|netflix|amazon|wikipedia|maps|google maps|chatgpt|linkedin|twitch|spotify web)$/i;
 
 /**
@@ -132,6 +135,29 @@ function parseLocalIntent(input) {
   if ((m = t.match(/^(?:previous|prev|last)(?: (?:song|track))$/i))) return { type: 'hotkey', keys: ['prev'], repeat: 1, summary: 'Previous track' };
   if (/^(?:play|pause|resume|play\/pause|play pause)(?: (?:the )?(?:music|song|media|video))?$/i.test(t)) {
     return { type: 'hotkey', keys: ['playpause'], repeat: 1, summary: 'Play/pause' };
+  }
+
+  // music: "play blinding lights on spotify", "spotify play ...", "play ... on youtube", "play ..."
+  const mediaTail = '(?:\\s+(?:app|desktop|player|web))?$';
+  const onSomewhere = t.match(new RegExp(`^(?:play|put on|listen to)\\s+(.{1,120}?)\\s+(?:on|in|with)\\s+(?:the\\s+)?(spotify|youtube|yt|you tube)${mediaTail}`, 'i'));
+  const platformLast = onSomewhere || t.match(new RegExp(`^(?:play|put on|listen to)\\s+(.{1,120}?)\\s+(spotify|youtube|yt|you tube)${mediaTail}`, 'i'));
+  if (platformLast) {
+    const platform = /spotify/i.test(platformLast[2]) ? 'spotify' : 'youtube';
+    const query = platformLast[1].trim().replace(/^["'“”]+|["'“”]+$/g, '');
+    if (query && !/^(?:music|song|video|it|that|this|something)$/i.test(query)) {
+      return { type: 'play_media', platform, query, summary: `Play "${truncQuery(query)}" on ${platform === 'spotify' ? 'Spotify' : 'YouTube'}` };
+    }
+  }
+  if ((m = t.match(/^(spotify|youtube|yt|you tube)\s*[:,]?\s*(?:play|search(?:\s+for)?)\s+(.{1,120})$/i))) {
+    const platform = /spotify/i.test(m[1]) ? 'spotify' : 'youtube';
+    const query = m[2].trim().replace(/^["'“”]+|["'“”]+$/g, '');
+    if (query) return { type: 'play_media', platform, query, summary: `Play "${truncQuery(query)}" on ${platform === 'spotify' ? 'Spotify' : 'YouTube'}` };
+  }
+  if ((m = t.match(/^(?:play|put on|listen to)\s+(.{2,120})$/i)) && !/^(?:music|song|video)$/i.test(m[1].trim())) {
+    const query = m[1].trim().replace(/^["'“”]+|["'“”]+$/g, '');
+    if (query && !/\b(?:and then|then play)\b/i.test(query)) {
+      return { type: 'play_media', platform: 'youtube', query, summary: `Play "${truncQuery(query)}" on YouTube` };
+    }
   }
 
   // type <text> [and press enter]
@@ -213,6 +239,11 @@ function normalizeResult(raw) {
     for (const a of raw.actions.slice(0, 6)) {
       if (!a || typeof a !== 'object') continue;
       if (a.type === 'open' && typeof a.target === 'string' && a.target) out.actions.push({ type: 'open', target: a.target.slice(0, 300) });
+      else if (a.type === 'play_media') {
+        const platform = /spotify/i.test(String(a.platform || a.target || '')) ? 'spotify' : 'youtube';
+        const query = String(a.query || a.text || a.target || '').trim().slice(0, 160);
+        if (query && !/^(?:youtube|spotify|yt)$/i.test(query)) out.actions.push({ type: 'play_media', platform, query });
+      }
       else if (a.type === 'type' && typeof a.text === 'string' && a.text) out.actions.push({ type: 'type', text: a.text.slice(0, 1000), enter: !!a.enter });
       else if (a.type === 'hotkey') {
         const keys = a.keys ?? a.target;

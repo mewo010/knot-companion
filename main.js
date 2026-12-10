@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 const fs = require('fs');
-const { app, BrowserWindow, globalShortcut, ipcMain, screen, desktopCapturer } = require('electron');
+const { app, BrowserWindow, globalShortcut, ipcMain, screen, desktopCapturer, Tray, Menu, nativeImage } = require('electron');
 const {
   GeminiRouter, parseLocalIntent, isVisionQuery, isComplexQuery, SYSTEM_PROMPT, buildPrompt,
 } = require('./gemini-router');
@@ -18,6 +18,13 @@ let state = 'idle'; let handsOn = true; let barOpen = false; let pendingPoint = 
 let promptGen = 0; let busy = false; let lastDisplay = null;
 let guideTimer = null; let rlTimer = null;
 const pendingConfirms = new Map(); let confirmSeq = 0;
+let tray = null; let orbHidden = false; let isQuitting = false;
+
+// 32x32 orb drawn as a PNG at build time: the tray never depends on an external .ico that may be missing.
+const TRAY_ICON_PNG = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAADIklEQVR42s2X204TYRDHufGOp/ANuOsdT+Klb8CFpSBoQQQElGPpAaHIURBEwVMMYDQeYmK45RGIApVyaOnumN/s99VdbGIxMd2LSb7OzDf//xx2ult3Y1TqLin10TG5Gk24DdGEGzHSgA7bZeNVD5pwI83j7rVY0o3FUs5gS8rJtqSdRZWUk0WHDR98qyXzN4cr0YTbGEu6TQqYcT63TpT2bj4sSSXBho8SSrpN3CXGPxGgpM3j7nWCtWacXQDaJkvSPnUu7dlzuTUdFHTY8FEyGWeXu8Qw7ameAD2lnC1pZ7sMDOijotyeKUp8tijxuUJQZj0bPvhaIsQgFjGrImDA460ZZ4cAZWAD2jFfkM7FM5U7jz2xv7Hhg68lYqqxQ8xKJP4oO2wV3GStGc8VpHOhoGBdS2fStXwqd58EBR02JbRgiMwYEpNlErGL7QgMnPbclN2Cd8x5GRMcoO7VE+l5eiI9ayfSa4QzOmxKZslUxE/CtAMM/2D6S9/I0FQEXz6V7pVTBel9diz3nh9L3/qx9G3kPVn3dNiUyIpXkYokUk7WPB0BAvU8Nkwuw0P/4n7wVS9TQPo38jLwMi8Dr47k/mtPOKPDpkTWvGpYEsQiZpvXil2w7J6w2UcC2c8WtY+UkmwISJb9L/IK+ODNkQy+/RkQdNjwwVdJrJh2LHiDeaEKkTIBthcLxJ89w0Q/KalmbsABG9rMyfBWTka2PeGMDpslwR3uEoNY/iqABaYlUK+TP1HaY5Fo7+dN9qtezymtBR/ezMnIu0MZfX8oYx8OVDijG/aT2MjrXW3FkveI6ixMnevGBBNs79FLOYO2/CwU23ubPf2lxEMGHNDxjweS/LSvwhkdNnzw5Y6tQnkWfG0AE2xdPLb/rFQ7fFp+03uGTLPfymm2AKa+7Ev66w8Vzuiw4YMvd7hLDGKVh3E6MAcN3gCmnUU/Adt/HT5f+ek3mZI1wBPfvqtwRqdV2P7dBu72rl2Yg+nyTlgEOxQEatyCWg9hzR/DMCyi2q/imv8ZheHvuPYvJGF4Jav9S2koXstD8WESik+zsHyc/vfP81981z8irgNRBwAAAABJRU5ErkJggg==';
+
+const DEFAULT_SETTINGS = { toggleShortcut: 'CommandOrControl+Shift+Space' };
+let settings = { ...DEFAULT_SETTINGS };
 
 /* ───────────────────────── config ───────────────────────── */
 
@@ -68,6 +75,23 @@ function saveApiKey(raw) {
   return true;
 }
 
+/* ───────────────────────── settings (userData/settings.json) ───────────────────────── */
+
+const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
+
+function loadSettings() {
+  try {
+    const j = JSON.parse(fs.readFileSync(settingsFile(), 'utf8'));
+    if (j && typeof j.toggleShortcut === 'string' && j.toggleShortcut.trim()) settings.toggleShortcut = j.toggleShortcut.trim();
+  } catch { /* first run: defaults */ }
+}
+function saveSettings() {
+  try {
+    fs.mkdirSync(path.dirname(settingsFile()), { recursive: true });
+    fs.writeFileSync(settingsFile(), `${JSON.stringify(settings, null, 2)}\n`, 'utf8');
+  } catch (err) { console.warn('[settings] could not save:', err.message); }
+}
+
 /* ───────────────────────── overlay window ───────────────────────── */
 
 const send = (ch, payload) => { if (overlay && !overlay.isDestroyed()) overlay.webContents.send(ch, payload); };
@@ -87,6 +111,12 @@ function createOverlay(display) {
   // captureDisplay() hides the overlay with setOpacity(0) for a few frames instead.
   overlay.loadFile('index.html');
   overlay.once('ready-to-show', () => { fitOverlay(display); overlay.showInactive(); });
+  // The overlay must never die on Alt+F4 or an accidental close: keep the orb alive in the tray.
+  overlay.on('close', (e) => {
+    if (isQuitting) return;
+    e.preventDefault();
+    closeBar();
+  });
   overlay.webContents.on('did-finish-load', () => {
     send('hands', handsOn);
     send('key-status', { hasKey: !!process.env.GEMINI_API_KEY });
@@ -114,10 +144,12 @@ function showCard(text, opts = {}) { send('card', { text, anchor: opts.anchor ||
 function showStatus(text) { send('status', text); }
 
 function openBar(anchor) {
+  if (orbHidden) setOrbHidden(false);
   barOpen = true;
   overlay.setFocusable(true); overlay.focus();
   if (state === 'idle') setState('listening');
   send('bar:open', { anchor: anchor || null });
+  refreshTray();
 }
 function closeBar() {
   if (!barOpen) return;
@@ -125,6 +157,7 @@ function closeBar() {
   send('bar:close');
   overlay.setFocusable(false); // hands keyboard focus back to the previous app on Windows
   if (state === 'listening') setState('idle');
+  refreshTray();
 }
 
 function requestConfirm(summary, reason) {
@@ -202,6 +235,7 @@ function wireRouterEvents() {
 async function runLocal(intent, stale) {
   try {
     if (intent.type === 'open') await pc.openTarget(intent.target);
+    else if (intent.type === 'play_media') await pc.playMedia(intent.platform, intent.query);
     else if (intent.type === 'type') await pc.typeText(intent.text, intent.enter);
     else if (intent.type === 'hotkey') await pc.pressHotkey(intent.keys, { repeat: intent.repeat });
     if (!stale()) showStatus(intent.summary);
@@ -229,6 +263,7 @@ async function runActions(actions, display, stale) {
     if (stale()) return;
     try {
       if (a.type === 'open') await pc.openTarget(a.target);
+      else if (a.type === 'play_media') await pc.playMedia(a.platform, a.query);
       else if (a.type === 'type') await pc.typeText(a.text, a.enter);
       else if (a.type === 'hotkey') await pc.pressHotkey(a.keys);
       else if (a.type === 'click') await pc.clickAt(a.x, a.y, { label: a.label, double: a.double, display });
@@ -336,17 +371,116 @@ const onToggleBar = throttled(() => {
   openBar(null);
 }, 300);
 
-function registerShortcuts() {
-  const table = [
+const ownShortcuts = new Set();
+
+function hotkeyTable() {
+  return [
     ['Control+Shift+T', onPointHotkey],
-    ['Control+Shift+Space', onToggleBar],
+    [settings.toggleShortcut, onToggleBar],
     ['Control+Alt+X', abortAll],
     ['Control+Alt+H', () => setHands(!handsOn)],
-    ['Control+Alt+Q', () => app.quit()],
+    ['Control+Alt+Q', quitApp],
   ];
-  for (const [acc, fn] of table) {
-    if (!globalShortcut.register(acc, fn)) console.warn(`[shortcut] could not register ${acc} (already in use?)`);
+}
+
+/** Registers every hotkey that is not already held by this app. The toggle key is the user's. */
+function registerShortcuts() {
+  for (const [acc, fn] of hotkeyTable()) {
+    try {
+      if (globalShortcut.isRegistered(acc)) { ownShortcuts.add(acc); continue; }
+      if (globalShortcut.register(acc, fn)) ownShortcuts.add(acc);
+      else console.warn(`[shortcut] could not register ${acc} (already in use?)`);
+    } catch (err) { console.warn(`[shortcut] ${acc}: ${err.message}`); }
   }
+}
+
+/** Frees only the shortcuts this app owns, so a recording session never steals a system key. */
+function unregisterOwnShortcuts() {
+  for (const acc of ownShortcuts) { try { globalShortcut.unregister(acc); } catch { /* gone */ } }
+  ownShortcuts.clear();
+}
+
+const isAccelerator = (acc) => /^[A-Za-z0-9+]{2,60}$/.test(acc) && /[A-Za-z0-9]$/.test(acc);
+
+/** Saves a new toggle key; a key already taken by Windows or another app is refused and the old one stays. */
+function setToggleShortcut(raw) {
+  const acc = String(raw || '').trim();
+  if (!acc) return { ok: false, error: 'Pick a key or a key combination.' };
+  if (!isAccelerator(acc)) return { ok: false, error: 'That is not a shortcut I can register.' };
+  const prev = settings.toggleShortcut;
+  if (acc === prev && globalShortcut.isRegistered(prev)) return { ok: true, shortcut: acc };
+
+  unregisterOwnShortcuts();
+  let ok = false;
+  try { ok = globalShortcut.register(acc, onToggleBar); } catch { ok = false; }
+  if (ok) {
+    ownShortcuts.add(acc);
+    settings.toggleShortcut = acc;
+    saveSettings();
+    registerShortcuts(); // put the fixed hotkeys and any skipped key back
+    refreshTray();
+    send('settings:changed', { shortcut: acc });
+    return { ok: true, shortcut: acc };
+  }
+  registerShortcuts(); // restores the previous toggle key and the fixed hotkeys
+  return { ok: false, error: `${acc} is already used by Windows or another app. The old shortcut still works.` };
+}
+
+/* ───────────────────────── system tray ───────────────────────── */
+
+function quitApp() { isQuitting = true; app.quit(); }
+
+function trayImage() {
+  try {
+    const img = nativeImage.createFromBuffer(Buffer.from(TRAY_ICON_PNG, 'base64'));
+    if (img.isEmpty()) return nativeImage.createEmpty();
+    return img.resize({ width: 16, height: 16 });
+  } catch { return nativeImage.createEmpty(); }
+}
+
+function refreshTray() {
+  if (!tray) return;
+  try {
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: barOpen ? 'Close Command Bar' : 'Open Command Bar', click: () => onToggleBar() },
+      { label: orbHidden ? 'Show Orb' : 'Hide Orb', click: () => setOrbHidden(!orbHidden) },
+      { label: 'Settings', click: () => openSettings() },
+      { type: 'separator' },
+      { label: 'Quit Knot Companion', click: () => quitApp() },
+    ]));
+  } catch (err) { console.warn('[tray] menu failed:', err.message); }
+}
+
+function createTray() {
+  if (tray) return;
+  try {
+    tray = new Tray(trayImage());
+    tray.setToolTip('Knot Companion');
+    tray.on('click', () => onToggleBar());
+    refreshTray();
+  } catch (err) {
+    tray = null;
+    console.warn('[tray] unavailable:', err.message);
+  }
+}
+
+function setOrbHidden(hidden) {
+  orbHidden = !!hidden;
+  if (overlay && !overlay.isDestroyed()) {
+    if (orbHidden) { closeBar(); overlay.hide(); }
+    else {
+      overlay.showInactive();
+      overlay.setAlwaysOnTop(true, 'screen-saver');
+      overlay.setIgnoreMouseEvents(!barOpen, { forward: true });
+    }
+  }
+  refreshTray();
+}
+
+function openSettings() {
+  ensureOverlayOn(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
+  openBar(null);
+  send('settings:open');
 }
 
 /* ───────────────────────── IPC ───────────────────────── */
@@ -372,7 +506,15 @@ function registerIpc() {
   ipcMain.on('ui:hands', (e, on) => { if (trusted(e)) setHands(on); });
   ipcMain.on('ui:confirm', (e, { id, ok }) => { if (trusted(e)) { const f = pendingConfirms.get(id); if (f) f(!!ok); } });
   ipcMain.on('ui:abort', (e) => { if (trusted(e)) abortAll(); });
-  ipcMain.on('ui:quit', (e) => { if (trusted(e)) app.quit(); });
+  ipcMain.on('ui:quit', (e) => { if (trusted(e)) quitApp(); });
+  ipcMain.handle('settings:get', (e) => (trusted(e)
+    ? { ok: true, shortcut: settings.toggleShortcut, defaultShortcut: DEFAULT_SETTINGS.toggleShortcut, orbHidden }
+    : { ok: false }));
+  ipcMain.handle('settings:set-shortcut', (e, acc) => (trusted(e) ? setToggleShortcut(acc) : { ok: false, error: 'untrusted sender' }));
+  ipcMain.handle('settings:reset-shortcut', (e) => (trusted(e) ? setToggleShortcut(DEFAULT_SETTINGS.toggleShortcut) : { ok: false, error: 'untrusted sender' }));
+  // While the recorder listens, this app holds no global keys, so every combo reaches the renderer.
+  ipcMain.on('settings:record-start', (e) => { if (trusted(e)) unregisterOwnShortcuts(); });
+  ipcMain.on('settings:record-stop', (e) => { if (trusted(e)) registerShortcuts(); });
   ipcMain.handle('ui:ready', (e) => (trusted(e) ? { handsOn, hasKey: !!process.env.GEMINI_API_KEY, platform: process.platform } : null));
   ipcMain.handle('ui:set-key', (e, key) => {
     if (!trusted(e)) return { ok: false, error: 'untrusted sender' };
@@ -395,6 +537,7 @@ function registerIpc() {
 
 app.whenReady().then(() => {
   loadEnvFile();
+  loadSettings();
   router = new GeminiRouter({ userDataDir: app.getPath('userData'), apiKey: process.env.GEMINI_API_KEY });
   wireRouterEvents();
   pc = createPcActions({
@@ -403,6 +546,7 @@ app.whenReady().then(() => {
   });
   registerIpc();
   createOverlay(screen.getPrimaryDisplay());
+  createTray();
   registerShortcuts();
   pc.warm();
   router.init().catch((err) => console.warn('[router] init failed:', err.message));
@@ -418,5 +562,7 @@ app.whenReady().then(() => {
 });
 
 app.on('second-instance', () => { if (overlay) onToggleBar(); });
-app.on('will-quit', () => { globalShortcut.unregisterAll(); if (pc) pc.shutdown(); });
-app.on('window-all-closed', () => app.quit());
+app.on('will-quit', () => { isQuitting = true; globalShortcut.unregisterAll(); if (pc) pc.shutdown(); if (tray) { try { tray.destroy(); } catch { /* gone */ } tray = null; } });
+// Never exit when the last window closes: the tray and the orb stay alive until Quit is chosen.
+// Electron fires this with no event object, so the handler only has to do nothing (no app.quit()).
+app.on('window-all-closed', () => { /* stay alive in the tray */ });

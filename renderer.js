@@ -9,6 +9,8 @@
     card: $('card'), cardText: $('card-text'), status: $('status'), tag: $('tag'),
     confirm: $('confirm'), cTitle: $('c-title'), cReason: $('c-reason'), allow: $('c-allow'), deny: $('c-deny'),
     keyBtn: $('keybtn'), keyPanel: $('keypanel'), keyInput: $('key-input'), keySave: $('key-save'), keyNote: $('key-note'),
+    settingsBtn: $('settingsbtn'), settingsPanel: $('settingspanel'), sKey: $('s-key'),
+    sRecord: $('s-record'), sReset: $('s-reset'), sNote: $('s-note'),
   };
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const show = (n) => n.classList.remove('hidden');
@@ -54,7 +56,7 @@
     setInteractive(true);
     setTimeout(() => el.input.focus(), 30);
   }
-  function hideBar() { barOpen = false; hide(el.bar); el.input.value = ''; hideKeyPanel(); }
+  function hideBar() { barOpen = false; hide(el.bar); el.input.value = ''; hideKeyPanel(); hideSettings(); }
   function toggleBar() {
     if (barOpen) { hideBar(); api.setBarOpen(false); }
     else { api.setBarOpen(true); showBar(null); }
@@ -73,7 +75,8 @@
   });
 
   el.hands.addEventListener('click', () => api.setHands(!handsOn));
-  el.quit.addEventListener('click', () => api.quit());
+  // X only collapses the bar. The app keeps running in the tray; Quit is in the tray menu.
+  el.quit.addEventListener('click', () => { hideBar(); api.setBarOpen(false); });
 
   /* ---- Gemini key panel: packaged builds have no .env to hand-edit ---- */
   const KEY_NOTE = "Saved in this app's user data folder, never in Git.";
@@ -111,6 +114,117 @@
     if (e.key === 'Enter') { e.preventDefault(); el.keySave.click(); }
     else if (e.key === 'Escape') { e.preventDefault(); hideKeyPanel(); }
   });
+  /* ---- settings panel: record a global shortcut for opening the bar ---- */
+  const MOD_LABEL = { Control: 'Ctrl', Alt: 'Alt', Shift: 'Shift', Super: 'Win' };
+  const CODE_KEYS = {
+    Space: 'Space', Tab: 'Tab', Enter: 'Enter', Backspace: 'Backspace', Delete: 'Delete', Insert: 'Insert',
+    Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+    ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+    Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';',
+    Quote: "'", Comma: ',', Period: '.', Slash: '/', Backquote: '`',
+  };
+  const prettyAccel = (acc) => String(acc || '').replace(/CommandOrControl|Command|Control/gi, 'Ctrl').replace(/Super/gi, 'Win');
+
+  /** KeyboardEvent -> Electron accelerator key name, or null when only modifiers are held. */
+  function keyFromEvent(e) {
+    const c = String(e.code || '');
+    if (/^Key[A-Z]$/.test(c)) return c.slice(3);
+    if (/^Digit[0-9]$/.test(c)) return c.slice(5);
+    if (/^F([1-9]|1[0-2])$/.test(c)) return c;
+    if (CODE_KEYS[c]) return CODE_KEYS[c];
+    if (e.key && e.key.length === 1 && /[A-Za-z0-9]/.test(e.key)) return e.key.toUpperCase();
+    return null;
+  }
+
+  let recording = false;
+  let savedShortcut = 'CommandOrControl+Shift+Space';
+  function setNote(text, bad) { el.sNote.textContent = text; el.sNote.classList.toggle('bad', !!bad); }
+
+  function startRecord() {
+    if (recording) return;
+    recording = true;
+    api.recordStart();
+    el.sRecord.textContent = 'Listening…';
+    el.sRecord.classList.add('rec');
+    el.sKey.textContent = '…';
+    setNote('Press the key combination now. Escape cancels.', false);
+    setInteractive(true);
+  }
+  function stopRecord() {
+    if (!recording) return;
+    recording = false;
+    api.recordStop();
+    el.sRecord.textContent = 'Record shortcut';
+    el.sRecord.classList.remove('rec');
+  }
+  async function saveShortcut(acc) {
+    stopRecord();
+    const res = await api.setShortcut(acc);
+    if (res && res.ok) {
+      savedShortcut = res.shortcut;
+      el.sKey.textContent = prettyAccel(res.shortcut);
+      setNote('Saved. This shortcut now opens the bar.', false);
+    } else {
+      el.sKey.textContent = prettyAccel(savedShortcut);
+      setNote((res && res.error) || 'Could not save that shortcut.', true);
+    }
+  }
+  function showSettings() {
+    show(el.settingsPanel);
+    el.settingsBtn.setAttribute('aria-expanded', 'true');
+    const r = el.bar.getBoundingClientRect();
+    placeNear(el.settingsPanel, r.left, r.top + r.height, 8);
+    setInteractive(true);
+    api.getSettings().then((s) => {
+      if (!s || !s.ok) return;
+      savedShortcut = s.shortcut;
+      el.sKey.textContent = prettyAccel(s.shortcut);
+    });
+  }
+  function hideSettings() {
+    stopRecord();
+    hide(el.settingsPanel);
+    el.settingsBtn.setAttribute('aria-expanded', 'false');
+  }
+  el.settingsBtn.addEventListener('click', () => {
+    if (el.settingsPanel.classList.contains('hidden')) showSettings(); else { hideSettings(); setInteractive(barOpen); }
+  });
+  el.sRecord.addEventListener('click', () => { if (recording) stopRecord(); else startRecord(); });
+  el.sReset.addEventListener('click', async () => {
+    const res = await api.resetShortcut();
+    if (res && res.ok) {
+      savedShortcut = res.shortcut;
+      el.sKey.textContent = prettyAccel(res.shortcut);
+      setNote('Back to the default shortcut.', false);
+    } else setNote((res && res.error) || 'Could not reset the shortcut.', true);
+  });
+  addEventListener('keydown', (e) => {
+    if (!recording) return;
+    if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      stopRecord();
+      el.sKey.textContent = prettyAccel(savedShortcut);
+      setNote('Recording cancelled. Escape is not used as a shortcut.', false);
+      return;
+    }
+    const mods = [];
+    if (e.ctrlKey) mods.push('Control');
+    if (e.altKey) mods.push('Alt');
+    if (e.shiftKey) mods.push('Shift');
+    if (e.metaKey) mods.push('Super');
+    const key = keyFromEvent(e);
+    if (!key) {
+      if (mods.length) el.sKey.textContent = `${mods.map((m) => MOD_LABEL[m]).join('+')}+…`;
+      return;
+    }
+    if (mods.length === 0 && !/^F([1-9]|1[0-2])$/.test(key)) {
+      setNote('Add Ctrl, Alt, Shift or Win, or pick F1–F12.', true);
+      return;
+    }
+    e.preventDefault(); e.stopPropagation();
+    saveShortcut([...mods, key].join('+'));
+  }, true);
+
   function renderHands(on) {
     handsOn = !!on;
     el.hands.textContent = handsOn ? 'Hands on' : 'Hands off';
@@ -205,6 +319,11 @@
   });
   api.on('confirm:hide', ({ id }) => { if (id === confirmId || confirmId == null) { confirmId = null; hide(el.confirm); } });
   api.on('key-status', ({ hasKey }) => { el.keyBtn.classList.toggle('attn', !hasKey); });
+  api.on('settings:open', () => { if (!barOpen) showBar(null); showSettings(); });
+  api.on('settings:changed', ({ shortcut }) => {
+    savedShortcut = shortcut;
+    if (!recording) el.sKey.textContent = prettyAccel(shortcut);
+  });
 
   /* ---- boot ---- */
   try {
@@ -216,4 +335,5 @@
     renderHands(info.handsOn);
     el.keyBtn.classList.toggle('attn', !info.hasKey);
   });
+  api.getSettings().then((s) => { if (s && s.ok) { savedShortcut = s.shortcut; el.sKey.textContent = prettyAccel(s.shortcut); } });
 })();

@@ -19,8 +19,9 @@
   <div id="bar" class="bar hidden" data-hit>
     <input id="input" type="text" autocomplete="off" spellcheck="false" placeholder="Ask, point, or give a command">
     <button id="keybtn" class="chip" type="button" title="Gemini API key" aria-expanded="false">Key</button>
+    <button id="settingsbtn" class="chip" type="button" title="Settings" aria-expanded="false">Settings</button>
     <button id="hands" class="chip" type="button" title="Toggle Hands (Ctrl+Alt+H)" aria-pressed="false">Hands off</button>
-    <button id="quit" class="icon" type="button" title="Quit (Ctrl+Alt+Q)" aria-label="Quit">&times;</button>
+    <button id="quit" class="icon" type="button" title="Hide the bar. The orb keeps running in the tray." aria-label="Hide the bar">&times;</button>
   </div>
 
   <div id="keypanel" class="keypanel hidden" data-hit>
@@ -30,6 +31,19 @@
       <button id="key-save" type="button" class="primary">Save</button>
     </div>
     <div id="key-note" class="k-note">Saved in this app's user data folder, never in Git.</div>
+  </div>
+
+  <div id="settingspanel" class="keypanel settings hidden" data-hit>
+    <div class="k-title">Settings</div>
+    <div class="s-row">
+      <span class="s-label">Open shortcut</span>
+      <kbd id="s-key" class="s-key">Ctrl+Shift+Space</kbd>
+    </div>
+    <div class="s-actions">
+      <button id="s-record" type="button">Record shortcut</button>
+      <button id="s-reset" type="button">Reset to default</button>
+    </div>
+    <div id="s-note" class="k-note">Click Record, then press the key combination you want.</div>
   </div>
 
   <div id="confirm" class="confirm hidden" data-hit role="alertdialog" aria-labelledby="c-title">

@@ -37,26 +37,26 @@ npm run test:intents print local-intent parses (works in plain Node, no API key)
 ```
 
 Config: `GEMINI_API_KEY` env var, or a `.env` file next to `main.js` (`GEMINI_API_KEY=...`). Never commit `.env`.
-Runtime files in Electron `userData`: `gemini-models.json` (24h model cache), `usage.json` (daily counters), optional `limits.json`.
+Runtime files in Electron `userData`: `gemini-models.json` (24h model cache), `usage.json` (daily counters), `.env` (key saved from the UI), `settings.json` (`{"toggleShortcut":"CommandOrControl+Shift+Space"}`), optional `limits.json`.
 
 ## 4. Hotkeys
 
 | Key | Action |
 |---|---|
 | `Ctrl+Shift+T` | point-and-ask at the cursor |
-| `Ctrl+Shift+Space` | toggle the command bar |
+| `Ctrl+Shift+Space` (default, user can change it) | toggle the command bar |
 | `Ctrl+Alt+H` | toggle Hands |
 | `Ctrl+Alt+X` | **abort everything** |
 | `Escape` | abort, registered only while an action is running |
-| `Ctrl+Alt+Q` | quit |
+| `Ctrl+Alt+Q` | quit (same as tray > Quit) |
 
-Hotkeys are throttled (leading edge, 300-600 ms).
+Hotkeys are throttled (leading edge, 300-600 ms). The bar shortcut is stored in `userData/settings.json` and hot-swapped through `globalShortcut`; `Ctrl+Alt+X` is fixed and is never the user's key.
 
 ## 5. Gemini routing (`gemini-router.js`)
 
 **Never hardcode one model id.** Order of decisions per submit:
 
-1. **Local fast path** (`parseLocalIntent`): "open X", "type ...", "press ctrl+c", "volume up 20", "mute", "next track", "search for ...". Pure regex, no API call. Anything with `and`/`then`/`?` or more than 4 words after "open" falls through to Gemini.
+1. **Local fast path** (`parseLocalIntent`): "open X", "type ...", "press ctrl+c", "volume up 20", "mute", "next track", "search for ...", "play <song> [on spotify|youtube]", "spotify play <song>", "youtube play <song>". Pure regex, no API call. A bare "play" or "play music" is still play/pause; "play <song>" means YouTube. Anything with `and`/`then`/`?` or more than 4 words after "open" falls through to Gemini.
 2. **Text path**: no screenshot. Order `lite -> flash -> pro`.
 3. **Vision path** (point-and-ask, or `isVisionQuery`): screenshot downscaled to max 1280 px wide, JPEG quality 75. Order `flash -> lite -> pro`. `complex` queries (long or multi-step) prefer `pro -> flash -> lite`.
 
@@ -72,7 +72,7 @@ Hotkeys are throttled (leading edge, 300-600 ms).
 
 **Never** poll screenshots or call Gemini in a loop. Calls happen only on explicit submit or hotkey.
 
-Model output contract: one JSON object `{mode: "guide"|"act"|"answer", reply, box_2d: [ymin,xmin,ymax,xmax] | null, actions: []}`, coordinates normalized 0-1000 relative to the screenshot. Always passed through `normalizeResult` (which still accepts the older `{answer, target}` shape); actions are whitelisted (`open`, `type`, `hotkey`, `click`), max 6.
+Model output contract: one JSON object `{mode: "guide"|"act"|"answer", reply, box_2d: [ymin,xmin,ymax,xmax] | null, actions: []}`, coordinates normalized 0-1000 relative to the screenshot. Always passed through `normalizeResult` (which still accepts the older `{answer, target}` shape); actions are whitelisted (`open`, `play_media`, `type`, `hotkey`, `click`), max 6. A `play_media` action is `{"type":"play_media","platform":"youtube"|"spotify","query":"song and artist"}`.
 
 Vision calls are hard-bounded at 15 s (`timeoutMs`), flash-class models run with `thinkingBudget: 0`, and the per-fetch abort is capped at 15 s, so the orb can never sit in `thinking`.
 
@@ -102,7 +102,12 @@ Vision calls are hard-bounded at 15 s (`timeoutMs`), flash-class models run with
 
 Implementation: one hidden, persistent `powershell.exe -STA` host reading line-delimited JSON (`user32.dll` `SetCursorPos`/`mouse_event`/`keybd_event`, `SendKeys`, clipboard paste for non-ASCII text, `Start-Process`). Text is sent base64 to survive encodings. Typical action latency is tens of milliseconds.
 
-IPC actions (all go through the same gate): `guideTarget(box, label)`, `openTarget(target)`, `typeText(text, pressEnter)`, `pressHotkey(keys)`, `clickAt(x, y)`.
+IPC actions (all go through the same gate): `guideTarget(box, label)`, `openTarget(target)`, `playMedia(platform, query)`, `typeText(text, pressEnter)`, `pressHotkey(keys)`, `clickAt(x, y)`.
+
+`playMedia` is a safe action (no Allow click):
+
+- **youtube**: fetch `youtube.com/results?search_query=...` with a desktop User-Agent and a 5 s timeout, take the first `"videoId":"<11 chars>"`, then `shell.openExternal('https://www.youtube.com/watch?v=<id>&autoplay=1')`. If the scrape fails or returns nothing, open the results page instead. The node fetch never blocks the UI for more than 5 s.
+- **spotify**: `shell.openExternal('spotify:search:<encoded query>')` (falls back to `open.spotify.com/search/...` when the client is not installed), wait 1.2 s, focus the Spotify main window through the PowerShell host (`focus` op: `Get-Process spotify` -> `ShowWindow` + `SetForegroundWindow`), then send `Enter`. `Enter` is sent **only** when the focus call succeeded, so it can never land in an unrelated window.
 
 **Rules. Do not weaken them.**
 
@@ -118,13 +123,15 @@ IPC actions (all go through the same gate): `guideTarget(box, label)`, `openTarg
 5. Before a click, the lasso wraps the target for ~1 s so the user can see it.
 6. **Abort** (`Ctrl+Alt+X`, or `Escape` while acting): bumps an epoch (queued actions die), kills the PowerShell host (stops typing/clicking immediately), rejects pending confirmations, clears guides, resets the orb to `idle`, respawns the host and releases any held modifier keys.
 7. Screenshots are captured only on explicit user action. Nothing runs in the background.
-8. Model output is untrusted input: it is validated, whitelisted and gated like user input. Never `eval`, never pass it to a shell string. Text and targets reach PowerShell only base64-encoded.
-9. The renderer is sandboxed (`contextIsolation`, `sandbox`, strict CSP, channel allow-list in `preload.js`) and main verifies `event.sender` on every IPC handler.
+8. **Never quit on close.** `X` on the bar, `Alt+F4` and `window-all-closed` only collapse the bar; the process, the orb and the tray stay alive. Only tray > Quit, `Ctrl+Alt+Q` or `app.isQuitting` exit the app. Tray menu: Open/Close Command Bar, Hide/Show Orb, Settings, Quit. The tray icon is an inline PNG (`TRAY_ICON_PNG`), so it cannot fail on a missing `.ico`.
+9. **Settings**: `userData/settings.json` holds `toggleShortcut` (default `CommandOrControl+Shift+Space`). While the recorder is open the app unregisters its own global keys so the renderer sees every combo; on save, `globalShortcut.register` runs first and a key already taken by Windows/an app is refused with an inline warning and the old key is restored. The renderer converts `keydown` to an accelerator (`Control+Alt+K`, `F9`, ...), and never treats `Escape` as a shortcut.
+10. Model output is untrusted input: it is validated, whitelisted and gated like user input. Never `eval`, never pass it to a shell string. Text and targets reach PowerShell only base64-encoded.
+11. The renderer is sandboxed (`contextIsolation`, `sandbox`, strict CSP, channel allow-list in `preload.js`) and main verifies `event.sender` on every IPC handler.
 
 ## 10. Conventions
 
 - Plain CommonJS, `'use strict'`, no build step, no runtime dependencies besides Electron.
 - `gemini-router.js` must stay importable from plain Node. Keep Electron imports out of it.
 - UI copy: sentence case, say what happened and what to do. Errors do not apologize.
-- When adding an action type: add it to `normalizeResult`, `classifyRisk`, `runActions`, the system prompt, and this file.
+- When adding an action type: add it to `normalizeResult`, `classifyRisk`, `runActions`, `runLocal` (if the local fast path can emit it), the system prompt, and this file.
 - Test checklist after changes: lasso aligned on 100%/125%/150% displays; second monitor; rate-limit fallback; abort mid-typing; overlay absent from screenshots.
