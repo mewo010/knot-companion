@@ -16,7 +16,7 @@
   const show = (n) => n.classList.remove('hidden');
   const hide = (n) => n.classList.add('hidden');
 
-  let interactive = false; let drag = null; let barOpen = false; let barOpenedAt = 0;
+  let interactive = false; let drag = null; let barOpen = false; let barOpenedAt = 0; let barFocusTimer = null;
   let handsOn = false; let cardTimer = null; let statusTimer = null; let tagTimer = null; let confirmId = null;
 
   /* ---- click-through: only the orb and [data-hit] panels capture the mouse ---- */
@@ -54,9 +54,15 @@
     barOpen = true; barOpenedAt = performance.now();
     if (anchor) placeNear(el.bar, anchor.x, anchor.y, 26); else placeBesideOrb(el.bar);
     setInteractive(true);
-    setTimeout(() => el.input.focus(), 30);
+    clearTimeout(barFocusTimer);
+    barFocusTimer = setTimeout(() => { if (barOpen) el.input.focus(); }, 30);
   }
-  function hideBar() { barOpen = false; hide(el.bar); el.input.value = ''; hideKeyPanel(); hideSettings(); }
+  function hideBar() {
+    barOpen = false;
+    clearTimeout(barFocusTimer); barFocusTimer = null; // a close during the opening never steals focus
+    hide(el.bar); el.input.value = ''; hideKeyPanel(); hideSettings();
+    setInteractive(false); // back to click-through, so the closed bar cannot block the desktop
+  }
   function toggleBar() {
     if (barOpen) { hideBar(); api.setBarOpen(false); }
     else { api.setBarOpen(true); showBar(null); }

@@ -50,7 +50,7 @@ Runtime files in Electron `userData`: `gemini-models.json` (24h model cache), `u
 | `Escape` | abort, registered only while an action is running |
 | `Ctrl+Alt+Q` | quit (same as tray > Quit) |
 
-Hotkeys are throttled (leading edge, 300-600 ms). The bar shortcut is stored in `userData/settings.json` and hot-swapped through `globalShortcut`; `Ctrl+Alt+X` is fixed and is never the user's key.
+Point-and-ask is throttled (leading edge, 600 ms). The bar shortcut is one toggle: it reads the real bar state and calls the same `openBar`/`closeBar` as the tray and the orb. Windows repeats a held global shortcut, so the toggle waits for the burst to go quiet (~90 ms) and then toggles once. The key is stored in `userData/settings.json` and hot-swapped through `globalShortcut`; `Ctrl+Alt+X` is fixed and is never the user's key.
 
 ## 5. Gemini routing (`gemini-router.js`)
 

@@ -143,7 +143,13 @@ function setState(s) { state = s; send('state', s); }
 function showCard(text, opts = {}) { send('card', { text, anchor: opts.anchor || null, ttl: opts.ttl || 0 }); }
 function showStatus(text) { send('status', text); }
 
+/** True only when the bar is open and the overlay window can still show it. */
+function isBarOpen() {
+  return !!barOpen && !!overlay && !overlay.isDestroyed();
+}
+
 function openBar(anchor) {
+  if (!overlay || overlay.isDestroyed()) return;
   if (orbHidden) setOrbHidden(false);
   barOpen = true;
   overlay.setFocusable(true); overlay.focus();
@@ -152,10 +158,13 @@ function openBar(anchor) {
   refreshTray();
 }
 function closeBar() {
-  if (!barOpen) return;
+  if (!isBarOpen()) return;
   barOpen = false; pendingPoint = null;
   send('bar:close');
-  overlay.setFocusable(false); // hands keyboard focus back to the previous app on Windows
+  if (overlay && !overlay.isDestroyed()) {
+    overlay.setIgnoreMouseEvents(true, { forward: true }); // the closed bar never blocks a click
+    overlay.setFocusable(false); // hands keyboard focus back to the previous app on Windows
+  }
   if (state === 'listening') setState('idle');
   refreshTray();
 }
@@ -364,12 +373,26 @@ const onPointHotkey = throttled(() => {
   openBar({ x: lx, y: ly });
 }, 600);
 
-const onToggleBar = throttled(() => {
-  if (barOpen) { closeBar(); return; }
+/** The one toggle: reads the real state, then calls the existing open/close functions. */
+function toggleBar() {
+  if (isBarOpen()) { closeBar(); return; }
   pendingPoint = null;
   ensureOverlayOn(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
   openBar(null);
-}, 300);
+}
+
+// Windows repeats the global shortcut while the keys are held, and Electron cannot
+// ask for MOD_NOREPEAT. One physical press must toggle once, so wait for the burst
+// of callbacks to go quiet, then toggle. A separate press still toggles again.
+const PRESS_QUIET_MS = 90;
+let togglePressTimer = null;
+function onToggleBar() {
+  clearTimeout(togglePressTimer);
+  togglePressTimer = setTimeout(() => {
+    togglePressTimer = null;
+    toggleBar();
+  }, PRESS_QUIET_MS);
+}
 
 const ownShortcuts = new Set();
 
@@ -396,6 +419,7 @@ function registerShortcuts() {
 
 /** Frees only the shortcuts this app owns, so a recording session never steals a system key. */
 function unregisterOwnShortcuts() {
+  clearTimeout(togglePressTimer); togglePressTimer = null; // no half-finished toggle while recording
   for (const acc of ownShortcuts) { try { globalShortcut.unregister(acc); } catch { /* gone */ } }
   ownShortcuts.clear();
 }
@@ -442,7 +466,7 @@ function refreshTray() {
   if (!tray) return;
   try {
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: barOpen ? 'Close Command Bar' : 'Open Command Bar', click: () => onToggleBar() },
+      { label: isBarOpen() ? 'Close Command Bar' : 'Open Command Bar', click: () => toggleBar() },
       { label: orbHidden ? 'Show Orb' : 'Hide Orb', click: () => setOrbHidden(!orbHidden) },
       { label: 'Settings', click: () => openSettings() },
       { type: 'separator' },
@@ -456,7 +480,7 @@ function createTray() {
   try {
     tray = new Tray(trayImage());
     tray.setToolTip('Knot Companion');
-    tray.on('click', () => onToggleBar());
+    tray.on('click', () => toggleBar());
     refreshTray();
   } catch (err) {
     tray = null;
@@ -495,7 +519,7 @@ function registerIpc() {
   ipcMain.on('ui:set-interactive', (e, on) => { if (trusted(e)) overlay.setIgnoreMouseEvents(!on, { forward: true }); });
   ipcMain.on('ui:bar', (e, open) => {
     if (!trusted(e)) return;
-    if (open) { barOpen = true; overlay.setFocusable(true); overlay.focus(); if (state === 'idle') setState('listening'); }
+    if (open) openBar(null); // same path as the hotkey and the tray
     else {
       const hadPoint = !!pendingPoint;
       closeBar();
@@ -561,8 +585,8 @@ app.whenReady().then(() => {
   screen.on('display-removed', refit);
 });
 
-app.on('second-instance', () => { if (overlay) onToggleBar(); });
-app.on('will-quit', () => { isQuitting = true; globalShortcut.unregisterAll(); if (pc) pc.shutdown(); if (tray) { try { tray.destroy(); } catch { /* gone */ } tray = null; } });
+app.on('second-instance', () => { if (overlay) toggleBar(); });
+app.on('will-quit', () => { isQuitting = true; clearTimeout(togglePressTimer); globalShortcut.unregisterAll(); if (pc) pc.shutdown(); if (tray) { try { tray.destroy(); } catch { /* gone */ } tray = null; } });
 // Never exit when the last window closes: the tray and the orb stay alive until Quit is chosen.
 // Electron fires this with no event object, so the handler only has to do nothing (no app.quit()).
 app.on('window-all-closed', () => { /* stay alive in the tray */ });
