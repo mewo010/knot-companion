@@ -6,6 +6,7 @@ const {
   GeminiRouter, parseLocalIntent, isVisionQuery, isComplexQuery, SYSTEM_PROMPT, buildPrompt,
 } = require('./gemini-router');
 const { createPcActions } = require('./pc-actions');
+const barState = require('./bar-state');
 
 if (!app.requestSingleInstanceLock()) app.quit();
 
@@ -115,7 +116,7 @@ function createOverlay(display) {
   overlay.on('close', (e) => {
     if (isQuitting) return;
     e.preventDefault();
-    closeBar();
+    closeBar('overlay-close');
   });
   overlay.webContents.on('did-finish-load', () => {
     send('hands', handsOn);
@@ -148,26 +149,44 @@ function isBarOpen() {
   return !!barOpen && !!overlay && !overlay.isDestroyed();
 }
 
-function openBar(anchor) {
-  if (!overlay || overlay.isDestroyed()) return;
-  if (orbHidden) setOrbHidden(false);
-  barOpen = true;
-  overlay.setFocusable(true); overlay.focus();
-  if (state === 'idle') setState('listening');
-  send('bar:open', { anchor: anchor || null });
-  refreshTray();
+/** DEV only: setFocusable can fail on Windows, so show what the window really reports. */
+function logBarWindow(tag) {
+  if (!DEV || !overlay || overlay.isDestroyed()) return;
+  console.log(`[bar] ${tag}`, { barOpen, focusable: overlay.isFocusable(), focused: overlay.isFocused() });
 }
-function closeBar() {
-  if (!isBarOpen()) return;
-  barOpen = false; pendingPoint = null;
-  send('bar:close');
-  if (overlay && !overlay.isDestroyed()) {
+
+/**
+ * The only writer of barOpen. bar-state.next() decides the next value from the reason;
+ * this function applies it and sends bar:open or bar:close. Every path calls openBar,
+ * closeBar or toggleBar, so no path can change the flag on its own and leave the
+ * renderer behind.
+ */
+function setBar(reason, anchor) {
+  if (!overlay || overlay.isDestroyed()) return;
+  const want = barState.next(barOpen, reason);
+  if (want === barOpen) { logBarWindow(`no change (${reason})`); return; } // double open/close guard
+  barOpen = want;
+  if (want) {
+    if (orbHidden) setOrbHidden(false);
+    if (barState.TOGGLE_REASONS.has(reason)) pendingPoint = null; // a toggle is not a point question
+    ensureOverlayOn(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
+    overlay.setFocusable(true); overlay.focus();
+    if (state === 'idle') setState('listening');
+    send('bar:open', { anchor: anchor || null });
+  } else {
+    pendingPoint = null;
+    send('bar:close');
     overlay.setIgnoreMouseEvents(true, { forward: true }); // the closed bar never blocks a click
     overlay.setFocusable(false); // hands keyboard focus back to the previous app on Windows
+    if (state === 'listening') setState('idle');
   }
-  if (state === 'listening') setState('idle');
+  logBarWindow(`after ${reason}`);
   refreshTray();
 }
+
+function openBar(anchor, reason = 'renderer-open') { setBar(reason, anchor); }
+function closeBar(reason = 'renderer-close') { setBar(reason); }
+function toggleBar(reason = 'hotkey') { setBar(reason); }
 
 function requestConfirm(summary, reason) {
   return new Promise((resolve) => {
@@ -287,7 +306,7 @@ async function runPrompt(rawText) {
   if (!text && !point) return { ok: false };
   const gen = ++promptGen; const stale = () => gen !== promptGen;
   busy = true;
-  closeBar(); send('card:hide'); send('clear-guide', { now: true });
+  closeBar('submit'); send('card:hide'); send('clear-guide', { now: true });
   clearTimeout(guideTimer);
   setState('thinking');
 
@@ -370,16 +389,8 @@ const onPointHotkey = throttled(() => {
   pendingPoint = { display: disp, dip: cur };
   const lx = cur.x - disp.bounds.x; const ly = cur.y - disp.bounds.y;
   send('guide', { box: { x: lx - 18, y: ly - 18, w: 36, h: 36 }, label: '', mode: 'ring', sticky: true });
-  openBar({ x: lx, y: ly });
+  openBar({ x: lx, y: ly }, 'point');
 }, 600);
-
-/** The one toggle: reads the real state, then calls the existing open/close functions. */
-function toggleBar() {
-  if (isBarOpen()) { closeBar(); return; }
-  pendingPoint = null;
-  ensureOverlayOn(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
-  openBar(null);
-}
 
 // Windows repeats the global shortcut while the keys are held, and Electron cannot
 // ask for MOD_NOREPEAT. One physical press must toggle once, so wait for the burst
@@ -390,7 +401,10 @@ function onToggleBar() {
   clearTimeout(togglePressTimer);
   togglePressTimer = setTimeout(() => {
     togglePressTimer = null;
-    toggleBar();
+    // A global shortcut fires even while the overlay holds focus; log that it did.
+    if (DEV) console.log('[bar] hotkey press', { shortcut: settings.toggleShortcut, barOpen });
+    logBarWindow('hotkey press');
+    toggleBar('hotkey');
   }, PRESS_QUIET_MS);
 }
 
@@ -466,7 +480,7 @@ function refreshTray() {
   if (!tray) return;
   try {
     tray.setContextMenu(Menu.buildFromTemplate([
-      { label: isBarOpen() ? 'Close Command Bar' : 'Open Command Bar', click: () => toggleBar() },
+      { label: isBarOpen() ? 'Close Command Bar' : 'Open Command Bar', click: () => toggleBar('tray') },
       { label: orbHidden ? 'Show Orb' : 'Hide Orb', click: () => setOrbHidden(!orbHidden) },
       { label: 'Settings', click: () => openSettings() },
       { type: 'separator' },
@@ -480,7 +494,7 @@ function createTray() {
   try {
     tray = new Tray(trayImage());
     tray.setToolTip('Knot Companion');
-    tray.on('click', () => toggleBar());
+    tray.on('click', () => toggleBar('tray'));
     refreshTray();
   } catch (err) {
     tray = null;
@@ -491,7 +505,7 @@ function createTray() {
 function setOrbHidden(hidden) {
   orbHidden = !!hidden;
   if (overlay && !overlay.isDestroyed()) {
-    if (orbHidden) { closeBar(); overlay.hide(); }
+    if (orbHidden) { closeBar('orb-hidden'); overlay.hide(); }
     else {
       overlay.showInactive();
       overlay.setAlwaysOnTop(true, 'screen-saver');
@@ -503,7 +517,7 @@ function setOrbHidden(hidden) {
 
 function openSettings() {
   ensureOverlayOn(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
-  openBar(null);
+  openBar(null, 'settings');
   send('settings:open');
 }
 
@@ -519,10 +533,11 @@ function registerIpc() {
   ipcMain.on('ui:set-interactive', (e, on) => { if (trusted(e)) overlay.setIgnoreMouseEvents(!on, { forward: true }); });
   ipcMain.on('ui:bar', (e, open) => {
     if (!trusted(e)) return;
-    if (open) openBar(null); // same path as the hotkey and the tray
+    if (open === 'toggle') { toggleBar('orb-click'); return; } // one owner decides, even for the orb
+    if (open) openBar(null, 'renderer-open'); // same path as the hotkey and the tray
     else {
       const hadPoint = !!pendingPoint;
-      closeBar();
+      closeBar('renderer-close');
       if (hadPoint) send('clear-guide', { now: true });
     }
   });
@@ -539,7 +554,8 @@ function registerIpc() {
   // While the recorder listens, this app holds no global keys, so every combo reaches the renderer.
   ipcMain.on('settings:record-start', (e) => { if (trusted(e)) unregisterOwnShortcuts(); });
   ipcMain.on('settings:record-stop', (e) => { if (trusted(e)) registerShortcuts(); });
-  ipcMain.handle('ui:ready', (e) => (trusted(e) ? { handsOn, hasKey: !!process.env.GEMINI_API_KEY, platform: process.platform } : null));
+  // barOpen: a hotkey pressed before the renderer finished loading must not leave it behind.
+  ipcMain.handle('ui:ready', (e) => (trusted(e) ? { handsOn, hasKey: !!process.env.GEMINI_API_KEY, platform: process.platform, barOpen } : null));
   ipcMain.handle('ui:set-key', (e, key) => {
     if (!trusted(e)) return { ok: false, error: 'untrusted sender' };
     try {
@@ -585,7 +601,7 @@ app.whenReady().then(() => {
   screen.on('display-removed', refit);
 });
 
-app.on('second-instance', () => { if (overlay) toggleBar(); });
+app.on('second-instance', () => { if (overlay) toggleBar('second-instance'); });
 app.on('will-quit', () => { isQuitting = true; clearTimeout(togglePressTimer); globalShortcut.unregisterAll(); if (pc) pc.shutdown(); if (tray) { try { tray.destroy(); } catch { /* gone */ } tray = null; } });
 // Never exit when the last window closes: the tray and the orb stay alive until Quit is chosen.
 // Electron fires this with no event object, so the handler only has to do nothing (no app.quit()).

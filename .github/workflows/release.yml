@@ -35,6 +35,8 @@ jobs:
           node --check pc-actions.js
           node --check orb-canvas.js
           node --check renderer.js
+          node --check bar-state.js
+          node --test bar-state.test.js
           npm run test:intents
 
       - name: Build and publish Windows exe

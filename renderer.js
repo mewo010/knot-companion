@@ -16,7 +16,10 @@
   const show = (n) => n.classList.remove('hidden');
   const hide = (n) => n.classList.add('hidden');
 
+  // barOpen is only a copy of what main last said. The renderer never changes it alone:
+  // every open or close goes to main (api.setBarOpen), then main sends bar:open/bar:close.
   let interactive = false; let drag = null; let barOpen = false; let barOpenedAt = 0; let barFocusTimer = null;
+  let blurMutedUntil = 0; // a close makes the window blur; that blur must not ask for another close
   let handsOn = false; let cardTimer = null; let statusTimer = null; let tagTimer = null; let confirmId = null;
 
   /* ---- click-through: only the orb and [data-hit] panels capture the mouse ---- */
@@ -49,7 +52,7 @@
     placeAt(node, x, o.y - r.height / 2);
   }
 
-  /* ---- command bar ---- */
+  /* ---- command bar: render only, main owns the state ---- */
   function showBar(anchor) {
     barOpen = true; barOpenedAt = performance.now();
     if (anchor) placeNear(el.bar, anchor.x, anchor.y, 26); else placeBesideOrb(el.bar);
@@ -57,32 +60,36 @@
     clearTimeout(barFocusTimer);
     barFocusTimer = setTimeout(() => { if (barOpen) el.input.focus(); }, 30);
   }
-  function hideBar() {
+  function hideBar(fromMain) {
     barOpen = false;
+    if (fromMain) blurMutedUntil = performance.now() + 500; // the close itself blurs the window
     clearTimeout(barFocusTimer); barFocusTimer = null; // a close during the opening never steals focus
     hide(el.bar); el.input.value = ''; hideKeyPanel(); hideSettings();
     setInteractive(false); // back to click-through, so the closed bar cannot block the desktop
   }
-  function toggleBar() {
-    if (barOpen) { hideBar(); api.setBarOpen(false); }
-    else { api.setBarOpen(true); showBar(null); }
-  }
+  /** The one way the renderer closes the bar: ask main, then wait for bar:close. */
+  function requestClose() { api.setBarOpen(false); }
+  /** The one way the renderer toggles the bar (orb click): main decides. */
+  function requestToggle() { api.toggleBar(); }
   async function submit() {
-    const text = el.input.value.trim();
-    hideBar();
-    await api.submit(text);
+    // Main closes the bar in runPrompt and sends bar:close. Hiding it here would
+    // leave main's flag open and make the next hotkey press look dead.
+    await api.submit(el.input.value.trim());
   }
   el.input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); submit(); }
-    else if (e.key === 'Escape') { e.preventDefault(); hideBar(); api.setBarOpen(false); }
+    else if (e.key === 'Escape') { e.preventDefault(); requestClose(); }
   });
   addEventListener('blur', () => {
-    if (barOpen && performance.now() - barOpenedAt > 400) { hideBar(); api.setBarOpen(false); }
+    if (!barOpen) return; // already closed: a late blur does nothing
+    if (performance.now() < blurMutedUntil) return; // this blur came from a close, not the user
+    if (performance.now() - barOpenedAt <= 400) return; // the opening itself can blur once
+    requestClose();
   });
 
   el.hands.addEventListener('click', () => api.setHands(!handsOn));
   // X only collapses the bar. The app keeps running in the tray; Quit is in the tray menu.
-  el.quit.addEventListener('click', () => { hideBar(); api.setBarOpen(false); });
+  el.quit.addEventListener('click', () => requestClose());
 
   /* ---- Gemini key panel: packaged builds have no .env to hand-edit ---- */
   const KEY_NOTE = "Saved in this app's user data folder, never in Git.";
@@ -259,7 +266,7 @@
   addEventListener('mouseup', () => {
     if (!drag) return;
     const d = drag; drag = null;
-    if (!d.moved) toggleBar();
+    if (!d.moved) requestToggle();
     else { try { const o = fx.getOrb(); localStorage.setItem('orbPos', JSON.stringify({ fx: o.x / innerWidth, fy: o.y / innerHeight })); } catch { /* storage unavailable */ } }
   });
 
@@ -314,7 +321,7 @@
   api.on('card:hide', () => hide(el.card));
   api.on('status', showStatus);
   api.on('bar:open', ({ anchor }) => showBar(anchor));
-  api.on('bar:close', () => hideBar());
+  api.on('bar:close', () => hideBar(true));
   api.on('confirm:show', ({ id, summary, reason }) => {
     confirmId = id;
     el.cTitle.textContent = summary;
@@ -325,7 +332,7 @@
   });
   api.on('confirm:hide', ({ id }) => { if (id === confirmId || confirmId == null) { confirmId = null; hide(el.confirm); } });
   api.on('key-status', ({ hasKey }) => { el.keyBtn.classList.toggle('attn', !hasKey); });
-  api.on('settings:open', () => { if (!barOpen) showBar(null); showSettings(); });
+  api.on('settings:open', () => showSettings());
   api.on('settings:changed', ({ shortcut }) => {
     savedShortcut = shortcut;
     if (!recording) el.sKey.textContent = prettyAccel(shortcut);
@@ -340,6 +347,7 @@
     if (!info) return;
     renderHands(info.handsOn);
     el.keyBtn.classList.toggle('attn', !info.hasKey);
+    if (info.barOpen) showBar(null); // a hotkey pressed during load: main is the truth
   });
   api.getSettings().then((s) => { if (s && s.ok) { savedShortcut = s.shortcut; el.sKey.textContent = prettyAccel(s.shortcut); } });
 })();

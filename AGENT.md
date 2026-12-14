@@ -24,6 +24,8 @@ index.html        overlay shell (strict CSP, no inline script)
 styles.css        panels, bar, card, confirm badge
 orb-canvas.js     orb, rope physics, lasso (window.OrbFX)
 renderer.js       hit-testing, bar, cards, confirm UI
+bar-state.js      the bar's open state as a pure module (no Electron), used by main.js
+bar-state.test.js node:test proof that main and renderer end on the same bar state
 ```
 
 ## 3. Commands
@@ -32,7 +34,7 @@ renderer.js       hit-testing, bar, cards, confirm UI
 npm install          install Electron
 npm start            run
 npm run dev          run with detached DevTools and router logging
-npm run check        syntax-check every JS file
+npm run check        syntax-check every JS file, then run the bar-state tests
 npm run test:intents print local-intent parses (works in plain Node, no API key)
 ```
 
@@ -51,6 +53,8 @@ Runtime files in Electron `userData`: `gemini-models.json` (24h model cache), `u
 | `Ctrl+Alt+Q` | quit (same as tray > Quit) |
 
 Point-and-ask is throttled (leading edge, 600 ms). The bar shortcut is one toggle: it reads the real bar state and calls the same `openBar`/`closeBar` as the tray and the orb. Windows repeats a held global shortcut, so the toggle waits for the burst to go quiet (~90 ms) and then toggles once. The key is stored in `userData/settings.json` and hot-swapped through `globalShortcut`; `Ctrl+Alt+X` is fixed and is never the user's key.
+
+**The bar state has one owner: `main.js`.** `bar-state.js` holds the decision (`next(current, reason)` over a fixed reason list), `setBar()` is the only writer of the flag, and after each change it sends `bar:open` or `bar:close`. The renderer only renders: it asks with `api.setBarOpen()` / `api.toggleBar()` and waits for the message, so `submit()`, Escape, X and blur must never hide the bar on their own. A close also mutes the blur handler for 500 ms, because closing the bar blurs the window. `node --test bar-state.test.js` proves both sides agree after every path.
 
 ## 5. Gemini routing (`gemini-router.js`)
 

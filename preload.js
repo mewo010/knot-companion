@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('companion', {
   // UI plumbing
   setInteractive: (on) => ipcRenderer.send('ui:set-interactive', !!on),
   setBarOpen: (open) => ipcRenderer.send('ui:bar', !!open),
+  toggleBar: () => ipcRenderer.send('ui:bar', 'toggle'), // main owns the decision
   submit: (text) => ipcRenderer.invoke('ui:submit', String(text || '')),
   setHands: (on) => ipcRenderer.send('ui:hands', !!on),
   confirmResponse: (id, ok) => ipcRenderer.send('ui:confirm', { id, ok: !!ok }),
