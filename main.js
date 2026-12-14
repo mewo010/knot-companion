@@ -93,9 +93,57 @@ function saveSettings() {
   } catch (err) { console.warn('[settings] could not save:', err.message); }
 }
 
+/* ───────────────────────── bar log (userData/knot-bar.log) ───────────────────────── */
+
+// The bar log exists in packaged builds, not only DEV, so a bar that does not show can be
+// read back on the user's machine. Each write is guarded: a logging error must never stop
+// the hotkey. The file keeps the last 200 lines, trimmed once when the app starts.
+const BAR_LOG_LINES = 200;
+let barLogStarted = false;
+
+function barLogFile() {
+  try { return path.join(app.getPath('userData'), 'knot-bar.log'); } catch { return null; }
+}
+
+function startBarLog() {
+  const file = barLogFile();
+  if (!file) return;
+  try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch { /* already there */ }
+  try {
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    if (lines.length > BAR_LOG_LINES) fs.writeFileSync(file, `${lines.slice(-BAR_LOG_LINES).join('\n')}\n`, 'utf8');
+  } catch { /* first run: no file yet */ }
+}
+
+const asText = (p) => {
+  if (typeof p === 'string') return p;
+  try { return JSON.stringify(p); } catch { return String(p); }
+};
+
+function logBar(...parts) {
+  try {
+    if (!barLogStarted) { barLogStarted = true; startBarLog(); }
+    const file = barLogFile();
+    if (!file) return;
+    const text = parts.map(asText).join(' ');
+    fs.appendFileSync(file, `${new Date().toISOString()} ${text}\n`, 'utf8');
+    if (DEV) console.log(`[bar] ${text}`);
+  } catch { /* never throw from the logger */ }
+}
+
+function logBarError(tag, err) {
+  try { logBar(tag, 'THREW', String(err && err.message), String(err && err.stack)); } catch { /* never throw */ }
+}
+
 /* ───────────────────────── overlay window ───────────────────────── */
 
-const send = (ch, payload) => { if (overlay && !overlay.isDestroyed()) overlay.webContents.send(ch, payload); };
+const send = (ch, payload) => {
+  try {
+    if (!overlay || overlay.isDestroyed()) return false;
+    overlay.webContents.send(ch, payload);
+    return true;
+  } catch (err) { logBar(`send ${ch} failed:`, err.message); return false; }
+};
 
 function createOverlay(display) {
   const b = display.bounds;
@@ -149,10 +197,32 @@ function isBarOpen() {
   return !!barOpen && !!overlay && !overlay.isDestroyed();
 }
 
-/** DEV only: setFocusable can fail on Windows, so show what the window really reports. */
-function logBarWindow(tag) {
-  if (!DEV || !overlay || overlay.isDestroyed()) return;
-  console.log(`[bar] ${tag}`, { barOpen, focusable: overlay.isFocusable(), focused: overlay.isFocused() });
+/** What the window really reports. Each read is guarded, so one bad call cannot hide the rest. */
+function windowState() {
+  if (!overlay || overlay.isDestroyed()) return { visible: 'no-window', focusable: 'no-window', focused: 'no-window' };
+  const read = (fn) => { try { return fn(); } catch (err) { return `error:${err.message}`; } };
+  return {
+    visible: read(() => overlay.isVisible()),
+    focusable: read(() => overlay.isFocusable()),
+    focused: read(() => overlay.isFocused()),
+  };
+}
+
+/** True only when the window can show the bar right now. */
+function windowShowsBar() {
+  const s = windowState();
+  return s.visible === true;
+}
+
+/** One guarded window call: a call that fails on Windows is logged and the rest continue. */
+function tryWindow(tag, fn) {
+  try { return fn(); } catch (err) { logBar(`${tag} failed:`, err.message); return null; }
+}
+
+/** The pair main must agree on: the flag it holds and whether the renderer was told. */
+function logBarWindow(tag, told) {
+  const w = windowState();
+  logBar(tag, `barOpen=${barOpen}`, `visible=${w.visible}`, `focusable=${w.focusable}`, `focused=${w.focused}`, `rendererTold=${told === undefined ? 'n/a' : told}`);
 }
 
 /**
@@ -162,26 +232,37 @@ function logBarWindow(tag) {
  * renderer behind.
  */
 function setBar(reason, anchor) {
-  if (!overlay || overlay.isDestroyed()) return;
-  const want = barState.next(barOpen, reason);
-  if (want === barOpen) { logBarWindow(`no change (${reason})`); return; } // double open/close guard
-  barOpen = want;
-  if (want) {
-    if (orbHidden) setOrbHidden(false);
-    if (barState.TOGGLE_REASONS.has(reason)) pendingPoint = null; // a toggle is not a point question
-    ensureOverlayOn(screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
-    overlay.setFocusable(true); overlay.focus();
-    if (state === 'idle') setState('listening');
-    send('bar:open', { anchor: anchor || null });
-  } else {
-    pendingPoint = null;
-    send('bar:close');
-    overlay.setIgnoreMouseEvents(true, { forward: true }); // the closed bar never blocks a click
-    overlay.setFocusable(false); // hands keyboard focus back to the previous app on Windows
-    if (state === 'listening') setState('idle');
-  }
-  logBarWindow(`after ${reason}`);
-  refreshTray();
+  try {
+    if (!overlay || overlay.isDestroyed()) { logBar(`setBar(${reason}) ignored: no overlay`); return; }
+    const want = barState.next(barOpen, reason);
+    // A heal press must open even though the flag already says open: the flag is wrong.
+    const forced = reason === 'hotkey-heal';
+    if (!forced && want === barOpen) { logBarWindow(`setBar(${reason}) no change`, false); return; }
+    const was = barOpen;
+    barOpen = want;
+    let told = false;
+    if (want) {
+      if (orbHidden) setOrbHidden(false);
+      if (barState.TOGGLE_REASONS.has(reason) || forced) pendingPoint = null; // a toggle is not a point question
+      tryWindow('ensureOverlayOn', () => ensureOverlayOn(screen.getDisplayNearestPoint(screen.getCursorScreenPoint())));
+      // Show first: on Windows a focus() on a hidden window can leave the bar invisible.
+      if (orbHidden || !windowShowsBar()) tryWindow('showInactive', () => overlay.showInactive());
+      tryWindow('setAlwaysOnTop', () => overlay.setAlwaysOnTop(true, 'screen-saver'));
+      tryWindow('setFocusable(true)', () => overlay.setFocusable(true));
+      tryWindow('focus', () => overlay.focus()); // a window that cannot focus still shows the bar
+      if (state === 'idle') setState('listening');
+      told = send('bar:open', { anchor: anchor || null });
+    } else {
+      pendingPoint = null;
+      told = send('bar:close');
+      tryWindow('setIgnoreMouseEvents(true)', () => overlay.setIgnoreMouseEvents(true, { forward: true })); // the closed bar never blocks a click
+      tryWindow('setFocusable(false)', () => overlay.setFocusable(false)); // hands keyboard focus back to the previous app on Windows
+      if (state === 'listening') setState('idle');
+    }
+    logBar(`bar state ${was} -> ${barOpen} (${reason})`);
+    logBarWindow(`after ${reason}`, told);
+    refreshTray();
+  } catch (err) { logBarError(`setBar(${reason})`, err); }
 }
 
 function openBar(anchor, reason = 'renderer-open') { setBar(reason, anchor); }
@@ -392,20 +473,26 @@ const onPointHotkey = throttled(() => {
   openBar({ x: lx, y: ly }, 'point');
 }, 600);
 
-// Windows repeats the global shortcut while the keys are held, and Electron cannot
-// ask for MOD_NOREPEAT. One physical press must toggle once, so wait for the burst
-// of callbacks to go quiet, then toggle. A separate press still toggles again.
-const PRESS_QUIET_MS = 90;
-let togglePressTimer = null;
+// Windows repeats the global shortcut while the keys are held, and Electron cannot ask
+// for MOD_NOREPEAT. One physical press must toggle once, so the first callback acts at
+// once and every callback in the next 350 ms is ignored. The old wait-for-quiet timer
+// re-armed on each repeat, so two callbacks 150 ms apart toggled twice and the bar opened
+// and closed in a blink.
+let lastToggleAt = 0;
 function onToggleBar() {
-  clearTimeout(togglePressTimer);
-  togglePressTimer = setTimeout(() => {
-    togglePressTimer = null;
+  try {
+    const now = Date.now();
+    logBar('hotkey callback', `t=${now}`, `shortcut=${settings.toggleShortcut}`, `barOpen=${barOpen}`);
+    if (!barState.allowsPress(lastToggleAt, now)) {
+      logBar('hotkey ignored', `t=${now}`, `since=${now - lastToggleAt}ms`, `cooldown=${barState.COOLDOWN_MS}ms`);
+      return;
+    }
+    lastToggleAt = now;
     // A global shortcut fires even while the overlay holds focus; log that it did.
-    if (DEV) console.log('[bar] hotkey press', { shortcut: settings.toggleShortcut, barOpen });
-    logBarWindow('hotkey press');
-    toggleBar('hotkey');
-  }, PRESS_QUIET_MS);
+    const reason = barState.pressReason(barOpen, windowShowsBar());
+    logBar('hotkey press', `t=${now}`, `reason=${reason}`);
+    setBar(reason);
+  } catch (err) { logBarError('hotkey handler', err); }
 }
 
 const ownShortcuts = new Set();
@@ -422,18 +509,35 @@ function hotkeyTable() {
 
 /** Registers every hotkey that is not already held by this app. The toggle key is the user's. */
 function registerShortcuts() {
+  const stored = settings.toggleShortcut;
+  let toggleOk = null;
+  let toggleAfter = null;
   for (const [acc, fn] of hotkeyTable()) {
     try {
-      if (globalShortcut.isRegistered(acc)) { ownShortcuts.add(acc); continue; }
-      if (globalShortcut.register(acc, fn)) ownShortcuts.add(acc);
+      if (globalShortcut.isRegistered(acc)) {
+        ownShortcuts.add(acc);
+        if (acc === stored) { toggleOk = true; toggleAfter = true; }
+        logBar('shortcut already registered', acc);
+        continue;
+      }
+      const ok = globalShortcut.register(acc, fn);
+      const after = globalShortcut.isRegistered(acc);
+      logBar('shortcut', acc, `register=${ok}`, `isRegistered=${after}`);
+      if (acc === stored) { toggleOk = ok; toggleAfter = after; }
+      if (ok) ownShortcuts.add(acc);
       else console.warn(`[shortcut] could not register ${acc} (already in use?)`);
-    } catch (err) { console.warn(`[shortcut] ${acc}: ${err.message}`); }
+    } catch (err) {
+      if (acc === stored) { toggleOk = `error:${err.message}`; }
+      logBar('shortcut failed', acc, err.message);
+      console.warn(`[shortcut] ${acc}: ${err.message}`);
+    }
   }
+  logBar('toggle shortcut', `stored=${stored}`, `register=${toggleOk}`, `isRegistered=${toggleAfter}`);
 }
 
 /** Frees only the shortcuts this app owns, so a recording session never steals a system key. */
 function unregisterOwnShortcuts() {
-  clearTimeout(togglePressTimer); togglePressTimer = null; // no half-finished toggle while recording
+  lastToggleAt = 0; // a fresh registration must not inherit the old cooldown
   for (const acc of ownShortcuts) { try { globalShortcut.unregister(acc); } catch { /* gone */ } }
   ownShortcuts.clear();
 }
@@ -450,7 +554,8 @@ function setToggleShortcut(raw) {
 
   unregisterOwnShortcuts();
   let ok = false;
-  try { ok = globalShortcut.register(acc, onToggleBar); } catch { ok = false; }
+  try { ok = globalShortcut.register(acc, onToggleBar); } catch (err) { ok = false; logBar('set shortcut failed', acc, err.message); }
+  logBar('set shortcut', acc, `register=${ok}`, `isRegistered=${tryWindow('isRegistered', () => globalShortcut.isRegistered(acc))}`);
   if (ok) {
     ownShortcuts.add(acc);
     settings.toggleShortcut = acc;
@@ -578,6 +683,7 @@ function registerIpc() {
 app.whenReady().then(() => {
   loadEnvFile();
   loadSettings();
+  logBar('app start', `version=${app.getVersion()}`, `storedShortcut=${settings.toggleShortcut}`, `log=${barLogFile()}`);
   router = new GeminiRouter({ userDataDir: app.getPath('userData'), apiKey: process.env.GEMINI_API_KEY });
   wireRouterEvents();
   pc = createPcActions({
@@ -602,7 +708,7 @@ app.whenReady().then(() => {
 });
 
 app.on('second-instance', () => { if (overlay) toggleBar('second-instance'); });
-app.on('will-quit', () => { isQuitting = true; clearTimeout(togglePressTimer); globalShortcut.unregisterAll(); if (pc) pc.shutdown(); if (tray) { try { tray.destroy(); } catch { /* gone */ } tray = null; } });
+app.on('will-quit', () => { isQuitting = true; logBar('app quit'); globalShortcut.unregisterAll(); if (pc) pc.shutdown(); if (tray) { try { tray.destroy(); } catch { /* gone */ } tray = null; } });
 // Never exit when the last window closes: the tray and the orb stay alive until Quit is chosen.
 // Electron fires this with no event object, so the handler only has to do nothing (no app.quit()).
 app.on('window-all-closed', () => { /* stay alive in the tray */ });

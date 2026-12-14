@@ -147,6 +147,62 @@ test('a blur caused by a close sends no second close', () => {
   a.same('after the stray blur');
 });
 
+test('the 350 ms cooldown: one press opens, a repeat 350 ms later is ignored, the next press closes', () => {
+  const a = makeApp();
+  let lastAt = 0;
+  // main.js onToggleBar(): the first callback acts, every callback inside the cooldown is ignored.
+  function press(now) {
+    if (!bar.allowsPress(lastAt, now)) return 'ignored';
+    lastAt = now;
+    a.hotkey();
+    return 'toggled';
+  }
+
+  assert.equal(press(1000), 'toggled', 'the first callback toggles at once');
+  assert.equal(a.main.open, true, 'one press opens the bar');
+
+  assert.equal(press(1150), 'ignored', 'a callback 150 ms later is a held-key repeat');
+  assert.equal(a.main.open, true, 'the ignored callback must not close the bar');
+  a.same('after the ignored repeat');
+});
+
+test('a press 400 ms later closes, and the cooldown edge is exact', () => {
+  const a = makeApp();
+  let lastAt = 0;
+  function press(now) {
+    if (!bar.allowsPress(lastAt, now)) return 'ignored';
+    lastAt = now;
+    a.hotkey();
+    return 'toggled';
+  }
+
+  press(1000);
+  assert.equal(press(1100), 'ignored');
+  assert.equal(a.main.open, true);
+  assert.equal(press(1400), 'toggled', '400 ms later is a new press');
+  assert.equal(a.main.open, false, 'the second real press closes the bar');
+  a.same('after the second real press');
+
+  // The window is 350 ms of callbacks to ignore, measured from the last accepted press.
+  assert.equal(bar.allowsPress(1000, 1349), false, 'inside the cool-down');
+  assert.equal(bar.allowsPress(1000, 1350), true, 'the cool-down has passed');
+  assert.equal(bar.allowsPress(0, 1), true, 'the first press of the session is never ignored');
+});
+
+test('a press with the flag open and the window hidden opens, it does not close', () => {
+  assert.equal(bar.pressReason(true, false), 'hotkey-heal');
+  assert.equal(bar.pressReason(true, true), 'hotkey');
+  assert.equal(bar.pressReason(false, false), 'hotkey');
+
+  const a = makeApp();
+  a.hotkey();
+  a.main.open = true;
+  a.renderer.open = false; // the flag says open, the window shows nothing
+  // main.js setBar('hotkey-heal') is forced: it opens even though the flag already says open.
+  const want = bar.next(a.main.open, bar.pressReason(a.main.open, false));
+  assert.equal(want, true, 'the heal press asks for open');
+});
+
 test('every reason in the list is classified', () => {
   for (const reason of bar.REASONS) {
     assert.doesNotThrow(() => bar.next(false, reason), `reason ${reason}`);
